@@ -2,3 +2,5 @@
 /target-nix
 /.direnv
 .aider*
+
+/result
