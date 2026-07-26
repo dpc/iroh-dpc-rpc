@@ -41,15 +41,63 @@ where
     Ok(v)
 }
 
+struct BoundedVecWriter {
+    bytes: Vec<u8>,
+    rejected_len: Option<usize>,
+}
+
+impl BoundedVecWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(128),
+            rejected_len: None,
+        }
+    }
+}
+
+const MESSAGE_SIZE_LIMIT_EXCEEDED: &str = "RPC message size limit exceeded";
+
+impl bincode::enc::write::Writer for &mut BoundedVecWriter {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), bincode::error::EncodeError> {
+        let len = self.bytes.len().saturating_add(bytes.len());
+        if len > MAX_MESSAGE_SIZE as usize {
+            self.rejected_len = Some(len);
+            return Err(bincode::error::EncodeError::Other(
+                MESSAGE_SIZE_LIMIT_EXCEEDED,
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn encode_bounded<T: Encode>(v: &T) -> RpcWriteResult<Vec<u8>> {
+    let mut writer = BoundedVecWriter::new();
+    let result = ::bincode::encode_into_writer(v, &mut writer, STD_BINCODE_CONFIG);
+    match result {
+        Err(source) => {
+            if matches!(
+                &source,
+                bincode::error::EncodeError::Other(MESSAGE_SIZE_LIMIT_EXCEEDED)
+            ) && let Some(len) = writer.rejected_len
+            {
+                return Err(crate::message_len(len).expect_err("rejected length exceeds limit"));
+            }
+            return Err(source).boxed().context(EncodingSnafu);
+        }
+        Ok(()) if writer.rejected_len.is_some() => {
+            let len = writer.rejected_len.expect("checked above");
+            return Err(crate::message_len(len).expect_err("rejected length exceeds limit"));
+        }
+        Ok(()) => {}
+    }
+    Ok(writer.bytes)
+}
+
 impl RpcWrite {
     /// Write one bincode-encoded message within [`MAX_MESSAGE_SIZE`].
     pub async fn write_message_bincode<T: Encode>(&mut self, v: &T) -> RpcWriteResult<()> {
-        let mut bytes = Vec::with_capacity(128);
-
-        ::bincode::encode_into_std_write(v, &mut bytes, STD_BINCODE_CONFIG)
-            .boxed()
-            .context(EncodingSnafu)?;
-
+        let bytes = encode_bounded(v)?;
         self.write_message_raw(&bytes).await
     }
 }

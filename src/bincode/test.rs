@@ -5,7 +5,7 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, endpoint::presets};
 use test_log::test;
 
-use crate::bincode::{RpcExtBincode, STD_BINCODE_CONFIG, decode_whole};
+use crate::bincode::{RpcExtBincode, STD_BINCODE_CONFIG, decode_whole, encode_bounded};
 use crate::{DpcRpc, MAX_MESSAGE_SIZE, RpcExt, RpcWriteError, message_len};
 
 const TEST_RPC_ID: u16 = 1;
@@ -65,6 +65,91 @@ fn bincode_uses_the_raw_message_limit() {
             limit: MAX_MESSAGE_SIZE,
             ..
         })
+    ));
+}
+
+#[test]
+fn bincode_stops_encoding_at_the_raw_message_limit() {
+    use std::cell::Cell;
+
+    struct Chunked<'a> {
+        writes: &'a Cell<usize>,
+    }
+
+    impl Encode for Chunked<'_> {
+        fn encode<E: bincode::enc::Encoder>(
+            &self,
+            encoder: &mut E,
+        ) -> Result<(), bincode::error::EncodeError> {
+            use bincode::enc::write::Writer as _;
+
+            let chunk = [0_u8; 1024 * 1024];
+            for _ in 0..64 {
+                self.writes.set(self.writes.get() + 1);
+                encoder.writer().write(&chunk)?;
+            }
+            Ok(())
+        }
+    }
+
+    let writes = Cell::new(0);
+    assert!(matches!(
+        encode_bounded(&Chunked { writes: &writes }),
+        Err(RpcWriteError::WriteLen {
+            len,
+            limit: MAX_MESSAGE_SIZE,
+        }) if len == MAX_MESSAGE_SIZE + 1024 * 1024
+    ));
+    assert_eq!(writes.get(), 17);
+}
+
+#[test]
+fn bincode_rejects_swallowed_size_errors() {
+    enum AfterRejection {
+        Ok,
+        DistinctError,
+    }
+
+    impl Encode for AfterRejection {
+        fn encode<E: bincode::enc::Encoder>(
+            &self,
+            encoder: &mut E,
+        ) -> Result<(), bincode::error::EncodeError> {
+            use bincode::enc::write::Writer as _;
+
+            let oversized = vec![0_u8; MAX_MESSAGE_SIZE as usize + 1];
+            let _ = encoder.writer().write(&oversized);
+            match self {
+                Self::Ok => Ok(()),
+                Self::DistinctError => Err(bincode::error::EncodeError::Other("distinct")),
+            }
+        }
+    }
+
+    struct SentinelCollision;
+
+    impl Encode for SentinelCollision {
+        fn encode<E: bincode::enc::Encoder>(
+            &self,
+            _encoder: &mut E,
+        ) -> Result<(), bincode::error::EncodeError> {
+            Err(bincode::error::EncodeError::Other(
+                super::MESSAGE_SIZE_LIMIT_EXCEEDED,
+            ))
+        }
+    }
+
+    assert!(matches!(
+        encode_bounded(&AfterRejection::Ok),
+        Err(RpcWriteError::WriteLen { .. })
+    ));
+    assert!(matches!(
+        encode_bounded(&AfterRejection::DistinctError),
+        Err(RpcWriteError::Encoding { .. })
+    ));
+    assert!(matches!(
+        encode_bounded(&SentinelCollision),
+        Err(RpcWriteError::Encoding { .. })
     ));
 }
 
