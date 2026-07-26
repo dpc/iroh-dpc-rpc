@@ -6,7 +6,7 @@ license = "MIT OR APACHE-2.0 OR MPL-2.0"
 description = "dpc's Iroh rpc library"
 
 [features]
-bao = ["dep:bao-tree"]
+bao = ["dep:bao-tree", "dep:iroh-io"]
 bincode = ["dep:bincode"]
 default = ["bao", "bincode"]
 
@@ -21,19 +21,26 @@ fnv = "1.0.7"
 futures-lite = "2.6.0"
 iroh = { version = "0.96.1", default-features = false }
 iroh-base = { version = "0.96.1", default-features = false }
-iroh-io = "0.6.2"
-rand = "0.8.0"
-redb = "2.3.0"
+iroh-io = { version = "0.6.2", optional = true }
 snafu = { version = "0.8.5", features = ["rust_1_81"] }
-tokio = { version = "1.44.2", features = ["macros"] }
+tokio = { version = "1.44.2", features = ["rt"] }
 tracing = "0.1.41"
 
 [dev-dependencies]
 clap = { version = "4.5.23", features = ["derive", "env"] }
 data-encoding = "2.7"
 test-log = { version = "0.2.16", features = ["trace"] }
+tokio = { version = "1.44.2", features = [
+  "macros",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+] }
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 
+[[example]]
+name = "echo"
+required-features = ["bincode"]
 
 [profile.dev]
 debug = false
