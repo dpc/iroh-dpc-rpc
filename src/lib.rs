@@ -44,6 +44,7 @@
 compile_error!("iroh-dpc-rpc requires a target pointer width of at least 32 bits");
 
 mod dpc_rpc;
+mod dpc_rpc_builder;
 mod handler_lifecycle;
 mod handler_tasks;
 mod outcome;
@@ -65,7 +66,8 @@ pub mod bincode;
 /// Internal catch-all error support retained as public API.
 pub mod error;
 
-pub use dpc_rpc::{DpcRpc, DpcRpcBuilder};
+pub use dpc_rpc::DpcRpc;
+pub use dpc_rpc_builder::DpcRpcBuilder;
 pub use outcome::HelloOutcome;
 pub use rpc_error::{RpcError, RpcResult};
 pub use rpc_ext::RpcExt;

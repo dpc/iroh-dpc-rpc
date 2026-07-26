@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fnv::FnvHashMap;
-use futures_lite::FutureExt as _;
-use iroh::PublicKey;
+use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use snafu::{ResultExt as _, whatever};
@@ -14,18 +13,18 @@ use tracing::debug;
 
 use crate::error::Whatever;
 use crate::{
-    DEFAULT_HELLO_NEGOTIATION_TIMEOUT, DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION,
-    HelloOutcome, LOG_TARGET, RpcError, RpcId, RpcRead, RpcWrite, handler_lifecycle, handler_tasks,
+    DpcRpcBuilder, HelloOutcome, LOG_TARGET, RpcError, RpcId, RpcRead, RpcWrite, handler_lifecycle,
+    handler_tasks,
 };
 
 /// Type erased handler fn
-type HandlerFn<S> = Box<
+pub(crate) type HandlerFn<S> = Box<
     dyn Fn(S, RpcWrite, RpcRead) -> futures_lite::future::Boxed<Result<(), RpcError>>
         + Send
         + Sync
         + 'static,
 >;
-type HandlerHelloFn<S> = Box<
+pub(crate) type HandlerHelloFn<S> = Box<
     dyn Fn(S, RpcWrite, RpcRead) -> futures_lite::future::Boxed<Result<HelloOutcome, RpcError>>
         + Send
         + Sync
@@ -33,8 +32,8 @@ type HandlerHelloFn<S> = Box<
 >;
 
 struct DpcRpcInner<S> {
-    /// Application state cloned into each request handler.
-    state: S,
+    /// Source of shared or connection-local handler context.
+    context_source: ContextSource<S>,
     /// Registered ordinary request handlers.
     handlers: FnvHashMap<RpcId, HandlerFn<S>>,
     /// Registered connection-establishment handlers.
@@ -47,7 +46,16 @@ struct DpcRpcInner<S> {
     lifecycle: handler_lifecycle::HandlerLifecycle,
 }
 
+pub(crate) enum ContextSource<S> {
+    Shared(S),
+    PerConnection(Box<dyn Fn(Connection, EndpointId) -> S + Send + Sync + 'static>),
+}
+
 /// An iroh protocol handler that dispatches RPC streams with bounded concurrency.
+///
+/// [`DpcRpc::builder`] supplies shared handler state.
+/// [`DpcRpc::builder_per_connection`] creates one handler context per admitted
+/// connection and keeps a library-owned context anchor through handler drain.
 ///
 /// Clones share one lifecycle. Once [`ProtocolHandler::shutdown`] begins, all
 /// accepted connections and their request handlers are cancelled, shutdown
@@ -71,11 +79,15 @@ where
 {
     async fn handle_request_hello(
         self,
+        connection_context: Option<&S>,
         send: RpcWrite,
         recv: RpcRead,
-        remote_id: PublicKey,
+        remote_id: EndpointId,
     ) -> HelloOutcome {
-        match self.handle_request_hello_try(send, recv, remote_id).await {
+        match self
+            .handle_request_hello_try(connection_context, send, recv, remote_id)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) => {
                 debug!(
@@ -91,9 +103,10 @@ where
 
     async fn handle_request_hello_try(
         &self,
+        connection_context: Option<&S>,
         send: RpcWrite,
         mut recv: RpcRead,
-        remote_id: PublicKey,
+        remote_id: EndpointId,
     ) -> Result<HelloOutcome, Whatever> {
         let rpc_id = recv
             .read_request_id()
@@ -108,7 +121,14 @@ where
         );
 
         if let Some(handler) = self.inner.handlers_hello.get(&rpc_id) {
-            Ok((handler)(self.inner.state.clone(), send, recv)
+            let context = match connection_context {
+                Some(context) => context.clone(),
+                None => match &self.inner.context_source {
+                    ContextSource::Shared(context) => context.clone(),
+                    ContextSource::PerConnection(_) => unreachable!("context created on admission"),
+                },
+            };
+            Ok((handler)(context, send, recv)
                 .await
                 .with_whatever_context(|_err| {
                     format!("Rpc handler for Hello RpcId {rpc_id} failed")
@@ -118,8 +138,17 @@ where
         }
     }
 
-    async fn handle_request(self, send: RpcWrite, recv: RpcRead, remote_id: PublicKey) {
-        if let Err(err) = self.handle_request_try(send, recv, remote_id).await {
+    async fn handle_request(
+        self,
+        connection_context: Option<Arc<S>>,
+        send: RpcWrite,
+        recv: RpcRead,
+        remote_id: EndpointId,
+    ) {
+        if let Err(err) = self
+            .handle_request_try(connection_context.as_deref(), send, recv, remote_id)
+            .await
+        {
             debug!(
                 target: LOG_TARGET,
                 from = %remote_id,
@@ -131,9 +160,10 @@ where
 
     async fn handle_request_try(
         &self,
+        connection_context: Option<&S>,
         send: RpcWrite,
         mut recv: RpcRead,
-        remote_id: PublicKey,
+        remote_id: EndpointId,
     ) -> Result<(), Whatever> {
         let rpc_id = recv
             .read_request_id()
@@ -148,7 +178,14 @@ where
         );
 
         if let Some(handler) = self.inner.handlers.get(&rpc_id) {
-            (handler)(self.inner.state.clone(), send, recv)
+            let context = match connection_context {
+                Some(context) => context.clone(),
+                None => match &self.inner.context_source {
+                    ContextSource::Shared(context) => context.clone(),
+                    ContextSource::PerConnection(_) => unreachable!("context created on admission"),
+                },
+            };
+            (handler)(context, send, recv)
                 .await
                 .with_whatever_context(|_err| format!("Rpc handler for RpcId {rpc_id} failed"))?;
         } else {
@@ -164,41 +201,17 @@ impl<S> fmt::Debug for DpcRpc<S> {
     }
 }
 
-#[bon::bon]
 impl<S> DpcRpc<S> {
-    /// Begin building a protocol handler with application state `state`.
-    ///
-    /// The state is cloned for every dispatched handler. Handler registration,
-    /// concurrency, and hello timeout are configured on the returned builder.
-    #[builder]
-    pub fn new(
-        #[builder(start_fn)] state: S,
-        #[builder(field)] handlers: FnvHashMap<RpcId, HandlerFn<S>>,
-        #[builder(field)] handlers_hello: FnvHashMap<RpcId, HandlerHelloFn<S>>,
-        /// Set the maximum ordinary request handlers run concurrently per connection.
-        ///
-        /// This limit excludes serial hello handlers and does not provide
-        /// aggregate admission control across connections. Further streams
-        /// remain in iroh's transport-level queue until a handler finishes. The default is
-        /// [`DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION`].
-        #[builder(
-            default = DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION
-        )]
+    pub(crate) fn from_parts(
+        context_source: ContextSource<S>,
+        handlers: FnvHashMap<RpcId, HandlerFn<S>>,
+        handlers_hello: FnvHashMap<RpcId, HandlerHelloFn<S>>,
         max_concurrent_requests_per_connection: NonZeroUsize,
-        /// Set the total deadline for hello negotiation on each connection.
-        ///
-        /// The deadline starts when the protocol accepts the connection and
-        /// covers waiting for streams, reading IDs, and running all hello
-        /// handlers. On expiry, the current hello handler is dropped and the
-        /// connection is closed. The default is
-        /// [`DEFAULT_HELLO_NEGOTIATION_TIMEOUT`]. This setting has no effect
-        /// when no hello handlers are registered.
-        #[builder(default = DEFAULT_HELLO_NEGOTIATION_TIMEOUT)]
         hello_negotiation_timeout: Duration,
     ) -> Self {
         Self {
             inner: Arc::new(DpcRpcInner {
-                state,
+                context_source,
                 handlers,
                 handlers_hello,
                 max_concurrent_requests_per_connection,
@@ -207,66 +220,36 @@ impl<S> DpcRpc<S> {
             }),
         }
     }
-}
 
-impl<BS: dpc_rpc_builder::State, S> DpcRpcBuilder<S, BS>
-where
-    S: Send + Clone,
-{
-    /// Register an ordinary handler for an RPC ID.
+    /// Begin building a protocol handler with application state `state`.
     ///
-    /// Ordinary handlers can run only after hello negotiation is promoted, if
-    /// any hello handler is registered.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an ordinary handler with the same RPC ID was already registered.
-    pub fn handler<F, FF>(mut self, rpc_id: impl Into<RpcId>, handler: F) -> Self
-    where
-        F: Send + Sync + 'static,
-        F: Fn(S, RpcWrite, RpcRead) -> FF,
-        FF: Future<Output = Result<(), RpcError>> + Send + 'static,
-    {
-        let rpc_id = rpc_id.into();
-        if self
-            .handlers
-            .insert(rpc_id, Box::new(move |s, w, r| handler(s, w, r).boxed()))
-            .is_some()
-        {
-            panic!("Multiple handler registered for rpc_id: {rpc_id:?}")
-        }
-        self
+    /// The state is cloned for every dispatched handler. Handler registration,
+    /// concurrency, and hello timeout are configured on the returned builder.
+    pub fn builder(state: S) -> DpcRpcBuilder<S> {
+        DpcRpcBuilder::new(ContextSource::Shared(state))
     }
-}
 
-impl<BS: dpc_rpc_builder::State, S> DpcRpcBuilder<S, BS>
-where
-    S: Send + Clone,
-{
-    /// Register a serial hello-negotiation handler for an RPC ID.
+    /// Begin building a protocol with context created once per accepted connection.
     ///
-    /// Registering any hello handler activates negotiation for every accepted
-    /// connection. The handler owns both stream halves and any reply protocol;
-    /// the framework interprets only its returned [`HelloOutcome`].
+    /// The factory runs after lifecycle admission and receives a clone of the
+    /// exact accepted connection plus its authenticated Iroh endpoint identity.
+    /// Every handler on that connection receives a clone of the same returned
+    /// context. Endpoint identity authenticates the transport peer; applications
+    /// remain responsible for authentication, authorization, session replacement,
+    /// generation, and stale-request policy.
     ///
-    /// # Panics
-    ///
-    /// Panics if a hello handler with the same RPC ID was already registered.
-    pub fn handler_hello<F, FF>(mut self, rpc_id: impl Into<RpcId>, handler: F) -> Self
+    /// The factory runs synchronously on the router task and cannot be cancelled.
+    /// It must be fast, nonblocking, and nonpanicking. Its execution counts
+    /// against hello negotiation time, and shutdown waits for an entered factory
+    /// to return before closing the connection and dropping the context.
+    pub fn builder_per_connection<A, F>(app_state: A, make_context: F) -> DpcRpcBuilder<S>
     where
-        F: Send + Sync + 'static,
-        F: Fn(S, RpcWrite, RpcRead) -> FF,
-        FF: Future<Output = Result<HelloOutcome, RpcError>> + Send + 'static,
+        A: Send + Sync + 'static,
+        F: Fn(&A, Connection, EndpointId) -> S + Send + Sync + 'static,
     {
-        let rpc_id = rpc_id.into();
-        if self
-            .handlers_hello
-            .insert(rpc_id, Box::new(move |s, w, r| handler(s, w, r).boxed()))
-            .is_some()
-        {
-            panic!("Multiple handler registered for rpc_id: {rpc_id:?}")
-        }
-        self
+        DpcRpcBuilder::new(ContextSource::PerConnection(Box::new(
+            move |connection, peer| make_context(&app_state, connection, peer),
+        )))
     }
 }
 
@@ -280,14 +263,25 @@ where
     ) -> impl futures_lite::Future<Output = Result<(), AcceptError>> + std::marker::Send {
         let s = self.clone();
         let registration = self.inner.lifecycle.register();
+        let hello_deadline = registration.as_ref().and_then(|_| {
+            (!self.inner.handlers_hello.is_empty())
+                .then(|| tokio::time::Instant::now() + self.inner.hello_negotiation_timeout)
+        });
         Box::pin(async move {
             let Some(mut registration) = registration else {
                 return Ok(());
             };
             let remote_id = conn.remote_id();
+            let connection_context = match &s.inner.context_source {
+                ContextSource::Shared(_) => None,
+                ContextSource::PerConnection(make_context) => {
+                    Some(Arc::new(make_context(conn.clone(), remote_id)))
+                }
+            };
 
             if !s.inner.handlers_hello.is_empty() {
-                let deadline = tokio::time::sleep(s.inner.hello_negotiation_timeout);
+                let deadline =
+                    tokio::time::sleep_until(hello_deadline.expect("captured on admission"));
                 tokio::pin!(deadline);
                 loop {
                     let accepted = tokio::select! {
@@ -330,7 +324,7 @@ where
                             conn.close(0u32.into(), b"RPC hello negotiation timed out");
                             return Ok(());
                         }
-                        outcome = s.clone().handle_request_hello(send, recv, remote_id) => outcome,
+                        outcome = s.clone().handle_request_hello(connection_context.as_deref(), send, recv, remote_id) => outcome,
                     };
                     match outcome {
                         HelloOutcome::Continue => continue,
@@ -349,14 +343,20 @@ where
                 while handlers.is_saturated() {
                     tokio::select! {
                         biased;
-                        _ = registration.cancelled() => break 'accept Ok(()),
+                        _ = registration.cancelled() => {
+                            conn.close(0u32.into(), b"RPC handler shutdown");
+                            break 'accept Ok(());
+                        }
                         _ = handlers.reap_one() => {}
                     }
                 }
 
                 let accepted = tokio::select! {
                     biased;
-                    _ = registration.cancelled() => break 'accept Ok(()),
+                    _ = registration.cancelled() => {
+                        conn.close(0u32.into(), b"RPC handler shutdown");
+                        break 'accept Ok(());
+                    }
                     _ = handlers.reap_one(), if !handlers.is_empty() => {
                         continue;
                     }
@@ -369,7 +369,12 @@ where
                 let (send, recv) = (RpcWrite { send }, RpcRead { recv });
 
                 handlers
-                    .try_spawn(s.clone().handle_request(send, recv, remote_id))
+                    .try_spawn(s.clone().handle_request(
+                        connection_context.clone(),
+                        send,
+                        recv,
+                        remote_id,
+                    ))
                     .unwrap_or_else(|_| unreachable!("capacity checked before accepting stream"));
             };
             handlers.abort_and_drain().await;

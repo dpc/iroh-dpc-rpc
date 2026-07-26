@@ -8,6 +8,16 @@ untrusted peers.
 How it works:
 
 * Every rpc call is its own stream.
+* `DpcRpc::builder(state)` clones shared state into every handler.
+  `DpcRpc::builder_per_connection(app_state, factory)` instead calls `factory`
+  exactly once for each admitted connection and clones that connection-local
+  context into every hello and ordinary handler on it. The factory receives the
+  accepted `iroh::endpoint::Connection` and authenticated `EndpointId`; retaining
+  that connection lets handlers make reverse calls through the existing
+  `RpcExt` or `RpcExtBincode` methods on the same transport connection.
+  The synchronous factory runs on the router task, counts against the hello
+  deadline, and cannot be cancelled; it must be fast, nonblocking, and
+  nonpanicking. Shutdown waits for an entered factory to return.
 * Registering any `handler_hello` activates a serial hello-negotiation phase on
   every connection. While it is active, only hello handlers can run:
   `Continue` accepts the next hello stream, `Promote` enters ordinary concurrent
@@ -37,9 +47,12 @@ How it works:
   to untrusted peers must separately limit accepted connections or authorize
   peers. Hello phases are serial per connection but are not globally bounded.
 * Router shutdown cancels blocked hello and ordinary handlers and waits for
-  their tasks to terminate. Ordinary-handler errors and panics are logged
-  instead of being silently detached. Handler futures must be cancellation-safe:
-  shutdown can drop them at any await point.
+  their tasks to terminate. It explicitly closes accepted connections and drops
+  the library-owned per-connection context after handler drain but before
+  shutdown returns. Ordinary-handler errors and panics are logged instead of
+  being silently detached. Handler futures must be cancellation-safe: shutdown
+  can drop them at any await point. Application-retained context clones and
+  application-spawned tasks can outlive library shutdown.
 * Each stream starts with an unsigned big-endian `u16` rpc id.
 * After that both sides can send one or more messages. Ordinary raw and
   `bincode` messages use an exact four-byte, big-endian `u32` length prefix and

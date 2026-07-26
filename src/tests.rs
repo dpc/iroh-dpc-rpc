@@ -3,13 +3,20 @@ use crate::rpc_write::checked_write_len;
 use iroh::Endpoint;
 use iroh::endpoint::Connection;
 use iroh::endpoint::presets;
-use iroh::protocol::Router;
+use iroh::protocol::{ProtocolHandler as _, Router};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn test_timeout<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(TEST_TIMEOUT, future)
+        .await
+        .expect("test operation timed out")
+}
 
 #[test]
 fn it_compiles() {
@@ -18,6 +25,25 @@ fn it_compiles() {
             println!("{s}");
             Ok(())
         })
+        .build();
+}
+
+#[test]
+fn public_builder_surface_remains_compatible() {
+    fn accepts_builder(_: DpcRpcBuilder<Arc<()>>) {}
+
+    accepts_builder(DpcRpc::builder(Arc::new(())));
+    let _ = DpcRpc::builder(Arc::new(()))
+        .maybe_max_concurrent_requests_per_connection(None)
+        .maybe_hello_negotiation_timeout(None)
+        .handler(1, |_state, _write, _read| async { Ok(()) })
+        .handler_hello(2, |_state, _write, _read| async {
+            Ok(HelloOutcome::Promote)
+        })
+        .build();
+    let _ = DpcRpc::builder(Arc::new(()))
+        .maybe_max_concurrent_requests_per_connection(NonZeroUsize::new(1))
+        .maybe_hello_negotiation_timeout(Some(Duration::from_secs(1)))
         .build();
 }
 
@@ -546,9 +572,9 @@ async fn hello_negotiation_deadline_drops_handler_and_closes_connection() {
 }
 
 async fn request_raw_reply(conn: &mut Connection, rpc_id: u16) -> Vec<u8> {
-    conn.make_rpc_raw(rpc_id, |_w, mut r| async move {
+    test_timeout(conn.make_rpc_raw(rpc_id, |_w, mut r| async move {
         r.read_message_raw().await.map_err(Into::into)
-    })
+    }))
     .await
     .unwrap()
 }
@@ -557,7 +583,442 @@ async fn open_request(
     conn: &Connection,
     rpc_id: u16,
 ) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
-    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let (mut send, recv) = test_timeout(conn.open_bi()).await.unwrap();
     send.write_all(&rpc_id.to_be_bytes()).await.unwrap();
     (send, recv)
+}
+
+#[derive(Clone)]
+struct ConnectionTestContext(Arc<ConnectionTestRoot>);
+
+struct ConnectionTestRoot {
+    id: usize,
+    authenticated: OnceLock<()>,
+    observations: mpsc::UnboundedSender<(usize, usize, &'static str)>,
+}
+
+#[tokio::test]
+async fn per_connection_factory_isolated_and_hello_state_is_reused() {
+    const ALPN: &[u8] = b"per-connection-context-test";
+    const HELLO_ID: u16 = 1;
+    const ORDINARY_ID: u16 = 2;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations, mut observed) = mpsc::unbounded_channel();
+    let (peers, mut observed_peers) = mpsc::unbounded_channel();
+    let rpc = DpcRpc::builder_per_connection(
+        (calls.clone(), observations, peers),
+        |(calls, observations, peers), _connection, peer| {
+            peers.send(peer).unwrap();
+            ConnectionTestContext(Arc::new(ConnectionTestRoot {
+                id: calls.fetch_add(1, Ordering::SeqCst),
+                authenticated: OnceLock::new(),
+                observations: observations.clone(),
+            }))
+        },
+    )
+    .handler_hello(HELLO_ID, |context, _w, _r| async move {
+        context.0.authenticated.set(()).unwrap();
+        let root = Arc::as_ptr(&context.0) as usize;
+        context
+            .0
+            .observations
+            .send((context.0.id, root, "hello"))
+            .unwrap();
+        Ok(HelloOutcome::Promote)
+    })
+    .handler(ORDINARY_ID, |context, _w, _r| async move {
+        assert!(context.0.authenticated.get().is_some());
+        let root = Arc::as_ptr(&context.0) as usize;
+        context
+            .0
+            .observations
+            .send((context.0.id, root, "ordinary"))
+            .unwrap();
+        Ok(())
+    })
+    .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let first_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let second_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let mut expected_peers = [first_endpoint.id(), second_endpoint.id()];
+    let first = first_endpoint
+        .connect(server_addr.clone(), ALPN)
+        .await
+        .unwrap();
+    let second = second_endpoint.connect(server_addr, ALPN).await.unwrap();
+
+    for connection in [&first, &second] {
+        let (mut send, _) = open_request(connection, HELLO_ID).await;
+        send.finish().unwrap();
+        let (mut send, _) = open_request(connection, ORDINARY_ID).await;
+        send.finish().unwrap();
+    }
+
+    let mut events = Vec::new();
+    for _ in 0..4 {
+        events.push(test_timeout(observed.recv()).await.unwrap());
+    }
+    events.sort_unstable_by_key(|event| (event.0, event.2));
+    assert_eq!((events[0].0, events[0].2), (0, "hello"));
+    assert_eq!((events[1].0, events[1].2), (0, "ordinary"));
+    assert_eq!(events[0].1, events[1].1);
+    assert_eq!((events[2].0, events[2].2), (1, "hello"));
+    assert_eq!((events[3].0, events[3].2), (1, "ordinary"));
+    assert_eq!(events[2].1, events[3].1);
+    assert_ne!(events[0].1, events[2].1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let mut actual_peers = [
+        test_timeout(observed_peers.recv()).await.unwrap(),
+        test_timeout(observed_peers.recv()).await.unwrap(),
+    ];
+    expected_peers.sort_unstable();
+    actual_peers.sort_unstable();
+    assert_eq!(actual_peers, expected_peers);
+
+    first_endpoint.close().await;
+    second_endpoint.close().await;
+    test_timeout(router.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn context_connection_supports_reverse_rpc_without_another_factory_call() {
+    const ALPN: &[u8] = b"per-connection-reverse-test";
+    const FORWARD_ID: u16 = 1;
+    const REVERSE_ID: u16 = 2;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server_rpc = DpcRpc::builder_per_connection(calls.clone(), |calls, connection, _peer| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        connection
+    })
+    .handler(FORWARD_ID, |mut connection, mut write, _read| async move {
+        let reply = connection
+            .make_rpc_raw(REVERSE_ID, |mut write, mut read| async move {
+                write.write_message_raw(b"reverse request").await?;
+                read.read_message_raw().await.map_err(Into::into)
+            })
+            .await?;
+        write.write_message_raw(&reply).await?;
+        Ok(())
+    })
+    .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint)
+        .accept(ALPN, server_rpc)
+        .spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let mut connection = client_endpoint.connect(server_addr, ALPN).await.unwrap();
+    let reverse_rpc = DpcRpc::builder(())
+        .handler(REVERSE_ID, |(), mut write, mut read| async move {
+            assert_eq!(read.read_message_raw().await?, b"reverse request");
+            write.write_message_raw(b"reverse reply").await?;
+            Ok(())
+        })
+        .build();
+    let reverse_dispatch = tokio::spawn({
+        let connection = connection.clone();
+        async move { reverse_rpc.accept(connection).await }
+    });
+
+    assert_eq!(
+        request_raw_reply(&mut connection, FORWARD_ID).await,
+        b"reverse reply"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    test_timeout(router.shutdown()).await.unwrap();
+    let _closed_by_server = test_timeout(reverse_dispatch).await.unwrap();
+    client_endpoint.close().await;
+}
+
+struct OrderedRootDrop(mpsc::UnboundedSender<&'static str>);
+
+impl Drop for OrderedRootDrop {
+    fn drop(&mut self) {
+        self.0.send("context").unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synchronous_factory_time_counts_against_hello_deadline() {
+    const ALPN: &[u8] = b"per-connection-factory-deadline-test";
+    const HELLO_ID: u16 = 1;
+
+    let (entered, entered_rx) = oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let release = Arc::new(Barrier::new(2));
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let rpc = DpcRpc::builder_per_connection(
+        (entered, release.clone(), events.clone()),
+        |(entered, release, events), _connection, _peer| {
+            entered.lock().unwrap().take().unwrap().send(()).unwrap();
+            release.wait();
+            Arc::new(OrderedRootDrop(events.clone()))
+        },
+    )
+    .hello_negotiation_timeout(Duration::ZERO)
+    .handler_hello(HELLO_ID, {
+        let events = events.clone();
+        move |_context, _write, _read| {
+            let events = events.clone();
+            async move {
+                events.send("hello").unwrap();
+                Ok(HelloOutcome::Promote)
+            }
+        }
+    })
+    .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let connection = client_endpoint.connect(server_addr, ALPN).await.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    release.wait();
+    tokio::time::timeout(TEST_TIMEOUT, connection.closed())
+        .await
+        .unwrap();
+    assert_eq!(test_timeout(observed.recv()).await.unwrap(), "context");
+    assert!(matches!(
+        observed.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    client_endpoint.close().await;
+    tokio::time::timeout(TEST_TIMEOUT, router.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hello_deadline_starts_before_accept_future_is_polled() {
+    const ALPN: &[u8] = b"accept-poll-delay-deadline-test";
+    const HELLO_ID: u16 = 1;
+    const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
+
+    let server_endpoint = Endpoint::builder(presets::Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let server_addr = server_endpoint.addr();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let (client_connection, server_connection) = test_timeout(async {
+        tokio::join!(client_endpoint.connect(server_addr, ALPN), async {
+            server_endpoint.accept().await.unwrap().await.unwrap()
+        })
+    })
+    .await;
+    let client_connection = client_connection.unwrap();
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let hello_calls = Arc::new(AtomicUsize::new(0));
+    let rpc = DpcRpc::builder_per_connection(
+        factory_calls.clone(),
+        |factory_calls, _connection, _peer| {
+            factory_calls.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .hello_negotiation_timeout(HELLO_TIMEOUT)
+    .handler_hello(HELLO_ID, {
+        let hello_calls = hello_calls.clone();
+        move |(), _write, _read| {
+            let hello_calls = hello_calls.clone();
+            async move {
+                hello_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HelloOutcome::Promote)
+            }
+        }
+    })
+    .build();
+
+    tokio::time::pause();
+    let mut accept = Box::pin(rpc.accept(server_connection));
+    tokio::time::advance(HELLO_TIMEOUT + Duration::from_secs(1)).await;
+    futures_lite::future::poll_once(accept.as_mut())
+        .await
+        .expect("expired hello deadline must complete accept")
+        .unwrap();
+    tokio::time::resume();
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hello_calls.load(Ordering::SeqCst), 0);
+    test_timeout(client_connection.closed()).await;
+    client_endpoint.close().await;
+    server_endpoint.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_drops_blocked_handler_before_connection_context() {
+    const ALPN: &[u8] = b"per-connection-shutdown-order-test";
+    const RPC_ID: u16 = 1;
+
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let (started, started_rx) = oneshot::channel();
+    let started = Arc::new(Mutex::new(Some(started)));
+    let rpc = DpcRpc::builder_per_connection(events.clone(), |events, _connection, _peer| {
+        Arc::new(OrderedRootDrop(events.clone()))
+    })
+    .handler(RPC_ID, {
+        let started = started.clone();
+        move |_context, _write, _read| {
+            let events = events.clone();
+            let started = started.clone();
+            async move {
+                struct HandlerDrop(mpsc::UnboundedSender<&'static str>);
+                impl Drop for HandlerDrop {
+                    fn drop(&mut self) {
+                        self.0.send("handler").unwrap();
+                    }
+                }
+                let _guard = HandlerDrop(events);
+                started.lock().unwrap().take().unwrap().send(()).unwrap();
+                std::future::pending().await
+            }
+        }
+    })
+    .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let connection = client_endpoint.connect(server_addr, ALPN).await.unwrap();
+    let _request = open_request(&connection, RPC_ID).await;
+    test_timeout(started_rx).await.unwrap();
+
+    test_timeout(router.shutdown()).await.unwrap();
+    assert_eq!(observed.try_recv(), Ok("handler"));
+    assert_eq!(observed.try_recv(), Ok("context"));
+    test_timeout(connection.closed()).await;
+    client_endpoint.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_drops_blocked_hello_before_connection_context() {
+    const ALPN: &[u8] = b"per-connection-hello-shutdown-order-test";
+    const RPC_ID: u16 = 1;
+
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let (started, started_rx) = oneshot::channel();
+    let started = Arc::new(Mutex::new(Some(started)));
+    let rpc = DpcRpc::builder_per_connection(events.clone(), |events, _connection, _peer| {
+        Arc::new(OrderedRootDrop(events.clone()))
+    })
+    .handler_hello(RPC_ID, {
+        let started = started.clone();
+        move |_context, _write, _read| {
+            let events = events.clone();
+            let started = started.clone();
+            async move {
+                struct HelloDrop(mpsc::UnboundedSender<&'static str>);
+                impl Drop for HelloDrop {
+                    fn drop(&mut self) {
+                        self.0.send("hello").unwrap();
+                    }
+                }
+                let _guard = HelloDrop(events);
+                started.lock().unwrap().take().unwrap().send(()).unwrap();
+                std::future::pending().await
+            }
+        }
+    })
+    .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let connection = client_endpoint.connect(server_addr, ALPN).await.unwrap();
+    let _request = open_request(&connection, RPC_ID).await;
+    test_timeout(started_rx).await.unwrap();
+
+    test_timeout(router.shutdown()).await.unwrap();
+    assert_eq!(observed.try_recv(), Ok("hello"));
+    assert_eq!(observed.try_recv(), Ok("context"));
+    test_timeout(connection.closed()).await;
+    client_endpoint.close().await;
+}
+
+#[tokio::test]
+async fn shared_builder_remains_shared_across_connections() {
+    const ALPN: &[u8] = b"shared-builder-regression-test";
+    const RPC_ID: u16 = 1;
+
+    let root = Arc::new(());
+    let (invocations, mut invoked) = mpsc::unbounded_channel();
+    let rpc = DpcRpc::builder((root.clone(), invocations))
+        .hello_negotiation_timeout(Duration::MAX)
+        .handler(RPC_ID, |state, _write, _read| async move {
+            state.1.send(Arc::downgrade(&state.0)).unwrap();
+            Ok(())
+        })
+        .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let first_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let second_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let first = first_endpoint
+        .connect(server_addr.clone(), ALPN)
+        .await
+        .unwrap();
+    let second = second_endpoint.connect(server_addr, ALPN).await.unwrap();
+    for connection in [&first, &second] {
+        let (mut send, _) = open_request(connection, RPC_ID).await;
+        send.finish().unwrap();
+    }
+    let first_root = test_timeout(invoked.recv()).await.unwrap();
+    let second_root = test_timeout(invoked.recv()).await.unwrap();
+    assert!(std::sync::Weak::ptr_eq(&first_root, &second_root));
+    assert!(std::sync::Weak::ptr_eq(&first_root, &Arc::downgrade(&root)));
+
+    first_endpoint.close().await;
+    second_endpoint.close().await;
+    test_timeout(router.shutdown()).await.unwrap();
+}
+
+struct CloneObservedState(Arc<AtomicUsize>);
+
+impl Clone for CloneObservedState {
+    fn clone(&self) -> Self {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Self(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn shared_state_is_cloned_only_after_successful_handler_lookup() {
+    const ALPN: &[u8] = b"shared-builder-clone-timing-test";
+    const KNOWN_ID: u16 = 1;
+    const UNKNOWN_ID: u16 = 2;
+
+    let clones = Arc::new(AtomicUsize::new(0));
+    let rpc = DpcRpc::builder(CloneObservedState(clones.clone()))
+        .handler(KNOWN_ID, |_state, _write, _read| async { Ok(()) })
+        .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let connection = client_endpoint.connect(server_addr, ALPN).await.unwrap();
+    let (mut send, recv) = open_request(&connection, UNKNOWN_ID).await;
+    send.finish().unwrap();
+    drop(recv);
+    tokio::time::timeout(TEST_TIMEOUT, send.stopped())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(clones.load(Ordering::SeqCst), 0);
+    client_endpoint.close().await;
+    tokio::time::timeout(TEST_TIMEOUT, router.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }

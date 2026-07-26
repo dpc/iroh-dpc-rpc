@@ -6,16 +6,31 @@ admission policy, authorization rules, deadlines, and deployment model.
 
 ## Trust boundaries
 
-Iroh authenticates the remote endpoint identity exposed as a `PublicKey`. That
+Iroh authenticates the remote endpoint identity exposed as an `EndpointId`. That
 authentication does **not** authorize an RPC or validate application data.
 Applications must authorize peers and individual operations. RPC IDs and all
 ordinary message lengths and bytes are peer-controlled.
 
-`DpcRpc` handlers receive cloned application state and stream halves, but not
-the connection's remote `PublicKey` or a per-connection context. Perform
-identity-based admission or authorization outside or in a wrapper around
-`DpcRpc`, or authenticate and authorize identity claims carried in the
-application protocol. Do not assume the handler arguments identify the peer.
+The shared `DpcRpc::builder` does not expose connection identity.
+`DpcRpc::builder_per_connection` supplies an application factory with a clone
+of the exact accepted connection and its authenticated Iroh `EndpointId`, then
+clones the returned context into handlers on that connection. The endpoint
+identity identifies the transport peer only. Applications still own credential
+verification, authenticated session state, generation and replacement policy,
+stale-request rejection, and authorization of every ordinary and reverse
+operation. If stale work must not cause side effects, couple the application's
+generation check to the protected mutation or transaction.
+
+Connection contexts often contain credentials or other secrets. Do not derive
+or emit `Debug` output that exposes them, and do not include them in logs or
+errors. Existing `RpcExt` APIs can open reverse RPC streams on the stored
+connection; applications own reverse-call deadlines, retries, cancellation, and
+task tracking.
+
+The per-connection factory runs synchronously on the router task after lifecycle
+admission. It cannot be preempted, counts against the hello deadline, and delays
+shutdown once entered. Keep it fast, nonblocking, and nonpanicking; move I/O and
+other fallible or asynchronous work into hello handlers.
 
 Registering any hello handler puts every connection into a serial hello phase.
 The phase accepts only hello IDs, in application-defined order, until a handler
@@ -40,8 +55,13 @@ message read.
 
 Ordinary handler concurrency is bounded per connection (64 by default).
 Shutdown cancels accepted connections and their handler tasks and waits for
-them to drain. Handler futures must be cancellation-safe because shutdown and
-hello timeout can drop them at any await point. The library supplies no
+them to drain. It explicitly closes each connection, then drops its own
+connection-context anchor after handler drain and before shutdown returns.
+Handler futures must be cancellation-safe because shutdown and hello timeout can
+drop them at any await point. A context clone intentionally retained by
+application code can outlive shutdown, so use weak references in registries when
+final context-root destruction must track connection teardown. The library
+does not manage application-spawned tasks. The library supplies no
 aggregate connection admission limit: deployments must bound accepted
 connections and authorize peers to prevent many connections from multiplying
 per-connection limits.
