@@ -6,10 +6,13 @@ pub mod bao;
 #[cfg(feature = "bincode")]
 pub mod bincode;
 pub mod error;
+mod handler_lifecycle;
+mod handler_tasks;
 mod util_error;
 use std::fmt;
 use std::future::Future;
 use std::marker::Sync;
+use std::num::NonZeroUsize;
 use std::result::Result;
 use std::sync::Arc;
 
@@ -25,6 +28,10 @@ use tracing::debug;
 use util_error::BoxedError;
 
 const LOG_TARGET: &str = "iroh-dpc-rpc";
+
+/// Default maximum number of ordinary request handlers running per connection.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION: NonZeroUsize =
+    NonZeroUsize::new(64).expect("default concurrency is nonzero");
 
 /// Maximum encoded size of an ordinary raw or bincode message: 16 MiB.
 ///
@@ -184,11 +191,25 @@ impl fmt::Display for RpcId {
 }
 
 struct DpcRpcInner<S> {
+    /// Application state cloned into each request handler.
     state: S,
+    /// Registered ordinary request handlers.
     handlers: FnvHashMap<RpcId, HandlerFn<S>>,
+    /// Registered connection-establishment handlers.
     handlers_hello: FnvHashMap<RpcId, HandlerHelloFn<S>>,
+    /// Per-connection bound for ordinary request handler tasks.
+    max_concurrent_requests_per_connection: NonZeroUsize,
+    /// Shared cancellation and connection-drain state.
+    lifecycle: handler_lifecycle::HandlerLifecycle,
 }
 
+/// An iroh protocol handler that dispatches RPC streams with bounded concurrency.
+///
+/// Clones share one lifecycle. Once [`ProtocolHandler::shutdown`] begins, all
+/// accepted connections and their request handlers are cancelled, shutdown
+/// waits for those tasks to terminate, and the handler cannot be restarted.
+/// Handler futures must be cancellation-safe because shutdown may drop them at
+/// any await point.
 #[derive(Clone)]
 pub struct DpcRpc<S> {
     inner: Arc<DpcRpcInner<S>>,
@@ -299,12 +320,24 @@ impl<S> DpcRpc<S> {
         #[builder(start_fn)] state: S,
         #[builder(field)] handlers: FnvHashMap<RpcId, HandlerFn<S>>,
         #[builder(field)] handlers_hello: FnvHashMap<RpcId, HandlerHelloFn<S>>,
+        /// Set the maximum ordinary request handlers run concurrently per connection.
+        ///
+        /// This limit excludes serial hello handlers and does not provide
+        /// aggregate admission control across connections. Further streams
+        /// remain in iroh's transport-level queue until a handler finishes. The default is
+        /// [`DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION`].
+        #[builder(
+            default = DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION
+        )]
+        max_concurrent_requests_per_connection: NonZeroUsize,
     ) -> Self {
         Self {
             inner: Arc::new(DpcRpcInner {
                 state,
                 handlers,
                 handlers_hello,
+                max_concurrent_requests_per_connection,
+                lifecycle: handler_lifecycle::HandlerLifecycle::new(),
             }),
         }
     }
@@ -363,28 +396,72 @@ where
         conn: Connection,
     ) -> impl futures_lite::Future<Output = Result<(), AcceptError>> + std::marker::Send {
         let s = self.clone();
+        let registration = self.inner.lifecycle.register();
         Box::pin(async move {
+            let Some(mut registration) = registration else {
+                return Ok(());
+            };
             let remote_id = conn.remote_id();
 
             if !s.inner.handlers_hello.is_empty() {
                 loop {
-                    let (send, recv) = conn.accept_bi().await?;
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = registration.cancelled() => return Ok(()),
+                        accepted = conn.accept_bi() => accepted,
+                    };
+                    let (send, recv) = accepted?;
                     let (send, recv) = (RpcWrite { send }, RpcRead { recv });
 
-                    match s.clone().handle_request_hello(send, recv, remote_id).await {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = registration.cancelled() => return Ok(()),
+                        outcome = s.clone().handle_request_hello(send, recv, remote_id) => outcome,
+                    };
+                    match outcome {
                         HelloOutcome::Continue => continue,
                         HelloOutcome::Promote => break,
                         HelloOutcome::Disconnect => return Ok(()),
                     };
                 }
             }
-            loop {
-                let (send, recv) = conn.accept_bi().await?;
+
+            let mut handlers =
+                handler_tasks::HandlerTasks::new(s.inner.max_concurrent_requests_per_connection);
+            let result = 'accept: loop {
+                while handlers.is_saturated() {
+                    tokio::select! {
+                        biased;
+                        _ = registration.cancelled() => break 'accept Ok(()),
+                        _ = handlers.reap_one() => {}
+                    }
+                }
+
+                let accepted = tokio::select! {
+                    biased;
+                    _ = registration.cancelled() => break 'accept Ok(()),
+                    _ = handlers.reap_one(), if !handlers.is_empty() => {
+                        continue;
+                    }
+                    accepted = conn.accept_bi() => accepted,
+                };
+                let (send, recv) = match accepted {
+                    Ok(streams) => streams,
+                    Err(err) => break Err(err.into()),
+                };
                 let (send, recv) = (RpcWrite { send }, RpcRead { recv });
 
-                tokio::spawn(s.clone().handle_request(send, recv, remote_id));
-            }
+                handlers
+                    .try_spawn(s.clone().handle_request(send, recv, remote_id))
+                    .unwrap_or_else(|_| unreachable!("capacity checked before accepting stream"));
+            };
+            handlers.abort_and_drain().await;
+            result
         })
+    }
+
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        self.inner.lifecycle.shutdown()
     }
 }
 
