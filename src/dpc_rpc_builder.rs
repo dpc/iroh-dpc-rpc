@@ -73,7 +73,8 @@ impl<S, BuilderState> DpcRpcBuilder<S, BuilderState> {
     /// The deadline starts at lifecycle admission and covers synchronous context
     /// construction, stream waits, ID reads, and every hello handler. Expiry closes
     /// the connection. The setting is inert without hello handlers. The default is
-    /// [`DEFAULT_HELLO_NEGOTIATION_TIMEOUT`].
+    /// [`DEFAULT_HELLO_NEGOTIATION_TIMEOUT`]. If the duration is too large for the
+    /// runtime clock to represent, negotiation does not expire.
     pub fn hello_negotiation_timeout(mut self, value: Duration) -> Self {
         self.hello_negotiation_timeout = value;
         self

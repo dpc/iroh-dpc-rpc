@@ -571,6 +571,33 @@ async fn hello_negotiation_deadline_drops_handler_and_closes_connection() {
     router.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn unrepresentable_hello_deadline_remains_operable() {
+    const ALPN: &[u8] = b"unrepresentable-hello-deadline-test";
+    const HELLO_ID: u16 = 1;
+
+    let (handled, handled_rx) = oneshot::channel();
+    let handled = Arc::new(Mutex::new(Some(handled)));
+    let rpc = DpcRpc::builder(handled)
+        .hello_negotiation_timeout(Duration::MAX)
+        .handler_hello(HELLO_ID, |handled, _write, _read| async move {
+            handled.lock().unwrap().take().unwrap().send(()).unwrap();
+            Ok(HelloOutcome::Promote)
+        })
+        .build();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint).accept(ALPN, rpc).spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let connection = client_endpoint.connect(server_addr, ALPN).await.unwrap();
+
+    let _hello = open_request(&connection, HELLO_ID).await;
+    test_timeout(handled_rx).await.unwrap();
+    test_timeout(router.shutdown()).await.unwrap();
+    test_timeout(connection.closed()).await;
+    client_endpoint.close().await;
+}
+
 async fn request_raw_reply(conn: &mut Connection, rpc_id: u16) -> Vec<u8> {
     test_timeout(conn.make_rpc_raw(rpc_id, |_w, mut r| async move {
         r.read_message_raw().await.map_err(Into::into)

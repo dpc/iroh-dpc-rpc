@@ -264,8 +264,9 @@ where
         let s = self.clone();
         let registration = self.inner.lifecycle.register();
         let hello_deadline = registration.as_ref().and_then(|_| {
-            (!self.inner.handlers_hello.is_empty())
-                .then(|| tokio::time::Instant::now() + self.inner.hello_negotiation_timeout)
+            (!self.inner.handlers_hello.is_empty()).then(|| {
+                tokio::time::Instant::now().checked_add(self.inner.hello_negotiation_timeout)
+            })
         });
         Box::pin(async move {
             let Some(mut registration) = registration else {
@@ -280,8 +281,12 @@ where
             };
 
             if !s.inner.handlers_hello.is_empty() {
-                let deadline =
-                    tokio::time::sleep_until(hello_deadline.expect("captured on admission"));
+                let deadline = async move {
+                    match hello_deadline.expect("captured on admission") {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::pin!(deadline);
                 loop {
                     let accepted = tokio::select! {
