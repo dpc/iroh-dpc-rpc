@@ -2,9 +2,8 @@ use std::time::{Duration, Instant};
 
 use bincode::{Decode, Encode};
 use clap::{Parser, Subcommand};
-use iroh::Endpoint;
 use iroh::protocol::Router;
-use iroh_base::EndpointAddr;
+use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::presets};
 use iroh_dpc_rpc::DpcRpc;
 use iroh_dpc_rpc::bincode::RpcExtBincode as _;
 use iroh_dpc_rpc::error::Whatever;
@@ -19,8 +18,7 @@ fn endpoint_addr_from_string(s: &str) -> Result<EndpointAddr, Whatever> {
     let bytes = data_encoding::BASE64URL_NOPAD
         .decode(s.as_bytes())
         .whatever_context("Failed to decode base64")?;
-    let id = iroh_base::EndpointId::try_from(&bytes[..])
-        .whatever_context("Failed to parse endpoint id")?;
+    let id = EndpointId::try_from(&bytes[..]).whatever_context("Failed to parse endpoint id")?;
     Ok(EndpointAddr::new(id))
 }
 
@@ -40,7 +38,7 @@ enum Commands {
     Server,
     /// Run as a client
     Client {
-        /// The connectivity ticket provided by the server
+        /// The endpoint ID provided by the server
         #[arg(short, long)]
         ticket: String,
         /// The message to echo
@@ -49,7 +47,7 @@ enum Commands {
     },
     /// Benchmark client performance
     ClientBenchmark {
-        /// The connectivity ticket provided by the server
+        /// The endpoint ID provided by the server
         #[arg(short, long)]
         ticket: String,
         /// Number of requests to send
@@ -92,8 +90,7 @@ async fn run_server() -> Result<(), Whatever> {
         })
         .build();
 
-    let endpoint = Endpoint::builder()
-        .bind()
+    let endpoint = Endpoint::bind(presets::N0)
         .await
         .whatever_context("Failed to bind endpoint")?;
 
@@ -102,46 +99,51 @@ async fn run_server() -> Result<(), Whatever> {
 
     let router = Router::builder(endpoint).accept(ECHO_RPC_ALPN, rpc).spawn();
 
-    println!("Server is running. Share this ticket with clients:");
+    println!("Server is running. Share this endpoint ID with clients:");
     println!("{}", endpoint_addr_to_string(&endpoint_addr));
     // wait until the user wants to
-    tokio::signal::ctrl_c()
+    let run_result = tokio::signal::ctrl_c()
         .await
-        .whatever_context("Failed to register signal handler")?;
-    router
+        .whatever_context("Failed to register signal handler");
+    let shutdown_result = router
         .shutdown()
         .await
-        .whatever_context("Failed to issue a shutdown")?;
+        .whatever_context("Failed to issue a shutdown");
 
-    Ok(())
+    run_result?;
+    shutdown_result
 }
 
 async fn run_client(ticket_str: &str, message: &str) -> Result<(), Whatever> {
     let endpoint_addr = endpoint_addr_from_string(ticket_str)?;
 
-    let endpoint = Endpoint::builder()
-        .bind()
+    let endpoint = Endpoint::bind(presets::N0)
         .await
         .whatever_context("Failed to bind endpoint")?;
 
-    let mut conn = endpoint
-        .connect(endpoint_addr, ECHO_RPC_ALPN)
-        .await
-        .whatever_context("Failed to connect")?;
+    let run_result = async {
+        let mut conn = endpoint
+            .connect(endpoint_addr, ECHO_RPC_ALPN)
+            .await
+            .whatever_context("Failed to connect")?;
 
-    let request = EchoRequest {
-        message: message.to_string(),
-    };
+        let request = EchoRequest {
+            message: message.to_string(),
+        };
 
-    println!("Sending message: {}", message);
-    let response: EchoResponse = conn
-        .make_request_response_bincode(ECHO_RPC_ID, request)
-        .await
-        .whatever_context("Request failed")?;
+        println!("Sending message: {}", message);
+        let response: EchoResponse = conn
+            .make_request_response_bincode(ECHO_RPC_ID, request)
+            .await
+            .whatever_context("Request failed")?;
 
-    println!("Received echo response: {}", response.message);
+        println!("Received echo response: {}", response.message);
+        Ok::<_, Whatever>(())
+    }
+    .await;
 
-    Ok(())
+    endpoint.close().await;
+    run_result
 }
 
 async fn run_client_benchmark(
@@ -191,41 +193,41 @@ async fn run_client_benchmark(
         // Spawn a task
         let handle = tokio::spawn(async move {
             let mut task_latencies = Vec::with_capacity(task_requests);
-            let endpoint = Endpoint::builder()
-                .bind()
+            let endpoint = Endpoint::bind(presets::N0)
                 .await
                 .whatever_context("Failed to bind endpoint")?;
-            let mut conn = endpoint
-                .connect(ticket_clone, ECHO_RPC_ALPN)
-                .await
-                .whatever_context("Failed to connect")?;
-
-            for _ in 0..task_requests {
-                let request = EchoRequest {
-                    message: message_clone.clone(),
-                };
-
-                let start = Instant::now();
-                let _: EchoResponse = conn
-                    .make_request_response_bincode(ECHO_RPC_ID, request)
+            let run_result = async {
+                let mut conn = endpoint
+                    .connect(ticket_clone, ECHO_RPC_ALPN)
                     .await
-                    .whatever_context("Request failed")?;
-                let elapsed = start.elapsed();
+                    .whatever_context("Failed to connect")?;
 
-                task_latencies.push(elapsed);
+                for _ in 0..task_requests {
+                    let request = EchoRequest {
+                        message: message_clone.clone(),
+                    };
 
-                // Update and report progress
-                let current = progress_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                if current % 100 == 0 || current == count {
-                    println!("Progress: {}/{}", current, count);
+                    let start = Instant::now();
+                    let _: EchoResponse = conn
+                        .make_request_response_bincode(ECHO_RPC_ID, request)
+                        .await
+                        .whatever_context("Request failed")?;
+                    task_latencies.push(start.elapsed());
+
+                    let current =
+                        progress_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if current.is_multiple_of(100) || current == count {
+                        println!("Progress: {}/{}", current, count);
+                    }
                 }
+
+                latencies_clone.lock().await.extend(task_latencies);
+                Ok::<_, Whatever>(())
             }
+            .await;
 
-            // Add results to the shared collection
-            let mut latencies = latencies_clone.lock().await;
-            latencies.extend(task_latencies);
-
-            Ok(())
+            endpoint.close().await;
+            run_result
         });
 
         handles.push(handle);

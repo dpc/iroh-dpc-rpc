@@ -22,7 +22,8 @@ TODO:
 * configurable msg size limits
 * configurable concurrency limits
 
-See [Echo Example](./examples/echo.rs).
+See [Echo Example](./examples/echo.rs). It shares only an endpoint ID, which
+the N0 preset resolves through Number 0's external DNS and relay infrastructure.
 
 ## AI usage disclosure
 

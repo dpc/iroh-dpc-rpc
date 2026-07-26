@@ -37,6 +37,11 @@ function job_cargo() {
     selfci step fail
   fi
 
+  selfci step start "MSRV feature combinations"
+  if ! nix build -L .#ci.msrv; then
+    selfci step fail
+  fi
+
   selfci step start "nextest"
   if ! nix build -L .#ci.tests; then
     selfci step fail

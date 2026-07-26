@@ -2,6 +2,7 @@
 name = "iroh-dpc-rpc"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "MIT OR APACHE-2.0 OR MPL-2.0"
 description = "dpc's Iroh rpc library"
 
@@ -19,8 +20,8 @@ convi = { version = "0.1.1", features = ["min_target_pointer_width_32"] }
 derive_more = { version = "2.0.1", features = ["from"] }
 fnv = "1.0.7"
 futures-lite = "2.6.0"
-iroh = { version = "0.96.1", default-features = false }
-iroh-base = { version = "0.96.1", default-features = false }
+# Keep the library provider-neutral; development targets select ring below.
+iroh = { version = "1.0.3", default-features = false }
 iroh-io = { version = "0.6.2", optional = true }
 snafu = { version = "0.8.5", features = ["rust_1_81"] }
 tokio = { version = "1.44.2", features = ["rt"] }
@@ -29,6 +30,8 @@ tracing = "0.1.41"
 [dev-dependencies]
 clap = { version = "4.5.23", features = ["derive", "env"] }
 data-encoding = "2.7"
+# Tests and examples need a concrete provider for the built-in presets.
+iroh = { version = "1.0.3", default-features = false, features = ["tls-ring"] }
 test-log = { version = "0.2.16", features = ["trace"] }
 tokio = { version = "1.44.2", features = [
   "macros",

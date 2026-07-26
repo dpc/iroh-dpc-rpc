@@ -5,6 +5,8 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
     flake-utils.url = "github:numtide/flake-utils";
     flakebox.url = "github:rustshop/flakebox";
+    rust-overlay.url = "github:oxalica/rust-overlay";
+    rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
@@ -13,13 +15,17 @@
       nixpkgs,
       flake-utils,
       flakebox,
+      rust-overlay,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
         projectName = "iroh-dpc-rpc";
 
-        pkgs = nixpkgs.legacyPackages.${system};
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [ (import rust-overlay) ];
+        };
 
         flakeboxLib = flakebox.lib.mkLib pkgs {
           config = {
@@ -31,6 +37,7 @@
               ".#ci.clippy"
               ".#ci.rustdoc"
               ".#ci.features"
+              ".#ci.msrv"
               ".#ci.${projectName}"
             ];
             just.rules.watch.enable = false;
@@ -63,6 +70,7 @@
         multiBuild = (flakeboxLib.craneMultiBuild { }) (
           craneLib':
           let
+            msrvCraneLib = craneLib'.overrideToolchain (p: p.rust-bin.stable."1.91.0".minimal);
             craneLib = (
               craneLib'.overrideArgs {
                 pname = projectName;
@@ -119,6 +127,25 @@
                   cargo check --profile "$CARGO_PROFILE" --workspace --lib $combo
                 done
                 cargo check --profile "$CARGO_PROFILE" --workspace --all-targets --all-features
+              '';
+              doInstallCargoArtifacts = false;
+              installArtifacts = false;
+            };
+
+            msrv = msrvCraneLib.mkCargoDerivation {
+              pname = "${projectName}-msrv";
+              src = buildSrc;
+              cargoArtifacts = null;
+              buildPhaseCargoCommand = ''
+                for combo in \
+                  "--no-default-features" \
+                  "--no-default-features --features bao" \
+                  "--no-default-features --features bincode" \
+                  "--all-features"
+                do
+                  echo "Checking MSRV feature combination: $combo"
+                  cargo check --locked --workspace --lib $combo
+                done
               '';
               doInstallCargoArtifacts = false;
               installArtifacts = false;

@@ -25,6 +25,8 @@ jobs:
 
         nix build -L .#ci.features
 
+        nix build -L .#ci.msrv
+
         nix build -L .#ci.iroh-dpc-rpc'
     strategy:
       matrix:

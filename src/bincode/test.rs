@@ -1,6 +1,6 @@
 use bincode::{Decode, Encode};
-use iroh::Endpoint;
 use iroh::protocol::Router;
+use iroh::{Endpoint, endpoint::presets};
 use test_log::test;
 
 use crate::bincode::RpcExtBincode;
@@ -25,11 +25,7 @@ struct TestResponse {
 
 #[test(tokio::test)]
 async fn test_bincode_rpc() {
-    let server_endpoint = Endpoint::builder()
-        .relay_mode(iroh::endpoint::RelayMode::Disabled)
-        .bind()
-        .await
-        .unwrap();
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
 
     let rpc = DpcRpc::builder(())
         .handler(TEST_RPC_ID, |_, mut w, mut r| async move {
@@ -58,7 +54,7 @@ async fn test_bincode_rpc() {
         .spawn();
 
     // Create client endpoint
-    let client_endpoint = Endpoint::builder().bind().await.unwrap();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
 
     // Connect to server
     let mut conn = client_endpoint
@@ -132,6 +128,6 @@ async fn test_bincode_rpc() {
         assert_eq!(response.data, request_clone.data);
     }
 
-    // Shutdown the server
+    client_endpoint.close().await;
     router.shutdown().await.unwrap();
 }
