@@ -6,9 +6,9 @@ license = "MIT OR APACHE-2.0 OR MPL-2.0"
 description = "dpc's Iroh rpc library"
 
 [features]
-default = ["bincode", "bao"]
-bincode = ["dep:bincode"]
 bao = ["dep:bao-tree"]
+bincode = ["dep:bincode"]
+default = ["bao", "bincode"]
 
 [dependencies]
 async-trait = "0.1.88"
@@ -29,16 +29,23 @@ tokio = { version = "1.44.2", features = ["macros"] }
 tracing = "0.1.41"
 
 [dev-dependencies]
-test-log = { version = "0.2.16", features = ["trace"] }
 clap = { version = "4.5.23", features = ["derive", "env"] }
 data-encoding = "2.7"
+test-log = { version = "0.2.16", features = ["trace"] }
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 
 
-[profile]
+[profile.dev]
+debug = false
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.ci]
-inherits = "dev"
+debug = false
 incremental = false
-debug = "line-tables-only"
+inherits = "dev"
 lto = "off"
+
+[profile.ci.package."*"]
+debug = false

@@ -23,3 +23,7 @@ TODO:
 * configurable concurrency limits
 
 See [Echo Example](./examples/echo.rs).
+
+## AI usage disclosure
+
+[I use LLMs when working on my projects.](https://dpc.pw/posts/he-went-to-the-slop-side/)

@@ -11,7 +11,21 @@ jobs:
     - name: Magic Nix Cache
       uses: DeterminateSystems/magic-nix-cache-action@v2
     - name: Build on ${{ matrix.host }}
-      run: nix build -L .#ci.flakebox-project
+      run: 'nix build -L .#treefmt
+
+        nix build -L .#ci.cargoFmt
+
+        nix build -L .#ci.workspace
+
+        nix build -L .#ci.tests
+
+        nix build -L .#ci.clippy
+
+        nix build -L .#ci.rustdoc
+
+        nix build -L .#ci.features
+
+        nix build -L .#ci.iroh-dpc-rpc'
     strategy:
       matrix:
         host:

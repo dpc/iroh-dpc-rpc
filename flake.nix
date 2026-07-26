@@ -17,13 +17,31 @@
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        projectName = "flakebox-project";
+        projectName = "iroh-dpc-rpc";
 
         pkgs = nixpkgs.legacyPackages.${system};
 
         flakeboxLib = flakebox.lib.mkLib pkgs {
           config = {
-            github.ci.buildOutputs = [ ".#ci.${projectName}" ];
+            github.ci.buildOutputs = [
+              ".#treefmt"
+              ".#ci.cargoFmt"
+              ".#ci.workspace"
+              ".#ci.tests"
+              ".#ci.clippy"
+              ".#ci.rustdoc"
+              ".#ci.features"
+              ".#ci.${projectName}"
+            ];
+            just.rules.watch.enable = false;
+            toolchain.components = [
+              "rustc"
+              "cargo"
+              "clippy"
+              "rust-analyzer"
+              "rust-src"
+              "rustfmt"
+            ];
           };
         };
 
@@ -31,6 +49,7 @@
           "Cargo.toml"
           "Cargo.lock"
           "src"
+          "examples"
         ];
 
         buildSrc = flakeboxLib.filterSubPaths {
@@ -49,20 +68,98 @@
                 pname = projectName;
                 src = buildSrc;
                 nativeBuildInputs = [ ];
+                env.RUSTDOCFLAGS = "-D warnings";
               }
             );
           in
-          {
-            ${projectName} = craneLib.buildPackage { };
+          rec {
+            workspaceDeps = craneLib.buildWorkspaceDepsOnly { };
+
+            workspace = craneLib.buildWorkspace {
+              cargoArtifacts = workspaceDeps;
+            };
+
+            tests = craneLib.cargoNextest {
+              cargoArtifacts = workspace;
+              cargoNextestExtraArgs = "--workspace";
+              doInstallCargoArtifacts = false;
+            };
+
+            clippy = craneLib.cargoClippy {
+              cargoArtifacts = workspaceDeps;
+              cargoClippyExtraArgs = "--workspace --all-targets --all-features";
+              doInstallCargoArtifacts = false;
+            };
+
+            cargoFmt = craneLib.cargoFmt {
+              doInstallCargoArtifacts = false;
+            };
+
+            rustdoc = craneLib.mkCargoDerivation {
+              pname = "${projectName}-rustdoc";
+              cargoArtifacts = workspaceDeps;
+              buildPhaseCargoCommand = "cargo doc --profile \"$CARGO_PROFILE\" --locked --workspace --all-features --no-deps";
+              doInstallCargoArtifacts = false;
+              installArtifacts = false;
+            };
+
+            features = craneLib.mkCargoDerivation {
+              pname = "${projectName}-features";
+              cargoArtifacts = workspaceDeps;
+              buildPhaseCargoCommand = ''
+                # Keep the individual combinations synchronized with
+                # [features] in Cargo.toml.
+                for combo in \
+                  "--no-default-features" \
+                  "--no-default-features --features bao" \
+                  "--no-default-features --features bincode" \
+                  "--all-features"
+                do
+                  echo "Checking feature combination: $combo"
+                  cargo check --profile "$CARGO_PROFILE" --workspace --lib $combo
+                done
+                cargo check --profile "$CARGO_PROFILE" --workspace --all-targets --all-features
+              '';
+              doInstallCargoArtifacts = false;
+              installArtifacts = false;
+            };
+
+            ${projectName} = craneLib.buildPackage {
+              cargoArtifacts = workspaceDeps;
+            };
           }
         );
+
+        treefmt =
+          pkgs.runCommand "treefmt-check"
+            {
+              nativeBuildInputs = [
+                pkgs.treefmt
+                pkgs.nixfmt-rfc-style
+                pkgs.rustfmt
+                pkgs.taplo
+              ];
+              src = self;
+            }
+            ''
+              cp -r "$src" work
+              chmod -R u+w work
+              cd work
+              treefmt --ci
+              touch "$out"
+            '';
       in
       {
-        packages.default = multiBuild.${projectName};
+        packages = {
+          inherit treefmt;
+          default = multiBuild.${projectName};
+        };
 
         legacyPackages = multiBuild;
 
-        devShells = flakeboxLib.mkShells { };
+        devShells = flakeboxLib.mkShells {
+          packages = [ pkgs.taplo ];
+        };
       }
     );
 }
