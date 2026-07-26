@@ -4,7 +4,9 @@ use bao_tree::{BlockSize, ByteRanges};
 use iroh_io::{TokioStreamReader, TokioStreamWriter};
 use snafu::ResultExt as _;
 
-use crate::{DecodingSnafu, EncodingSnafu, RpcResult};
+use crate::RpcResult;
+use crate::rpc_read::DecodingSnafu;
+use crate::rpc_write::{EncodingSnafu, checked_write_len};
 
 #[cfg(test)]
 mod test;
@@ -21,7 +23,7 @@ impl super::RpcWrite {
     /// streaming producer API. A length that cannot fit in `u32` is rejected
     /// before transfer; encoding and transport failures are also returned.
     pub async fn write_message_bao(&mut self, bytes: &[u8]) -> RpcResult<bao_tree::blake3::Hash> {
-        let bytes_len = crate::checked_write_len(bytes.len(), u32::MAX)?;
+        let bytes_len = checked_write_len(bytes.len(), u32::MAX)?;
         /// Use a block size of 16 KiB, a good default
         /// for most cases
         const BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);

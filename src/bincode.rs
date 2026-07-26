@@ -1,9 +1,10 @@
 use ::bincode::{Decode, Encode, config};
 use snafu::ResultExt as _;
 
+use crate::rpc_read::DecodingSnafu;
+use crate::rpc_write::EncodingSnafu;
 use crate::{
-    DecodingSnafu, EncodingSnafu, MAX_MESSAGE_SIZE, RpcExt, RpcId, RpcRead, RpcReadResult,
-    RpcResult, RpcWrite, RpcWriteResult,
+    MAX_MESSAGE_SIZE, RpcExt, RpcId, RpcRead, RpcReadResult, RpcResult, RpcWrite, RpcWriteResult,
 };
 
 #[cfg(test)]

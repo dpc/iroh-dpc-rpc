@@ -1,5 +1,7 @@
 use super::*;
+use crate::rpc_write::checked_write_len;
 use iroh::Endpoint;
+use iroh::endpoint::Connection;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use std::num::NonZeroUsize;
