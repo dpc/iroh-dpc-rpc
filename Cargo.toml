@@ -13,7 +13,10 @@ default = ["bao", "bincode"]
 
 [dependencies]
 async-trait = "0.1.88"
-bao-tree = { version = "0.13", optional = true }
+bao-tree = { version = "0.16", default-features = false, features = [
+  "tokio_fsm",
+  "validate",
+], optional = true }
 bincode = { version = "2.0.0", features = ["derive"], optional = true }
 bon = "3.3.0"
 convi = { version = "0.1.1", features = ["min_target_pointer_width_32"] }
