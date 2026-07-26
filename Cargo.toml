@@ -12,37 +12,37 @@ bincode = ["dep:bincode"]
 default = ["bao", "bincode"]
 
 [dependencies]
-async-trait = "0.1.88"
+async-trait = "0.1.91"
 bao-tree = { version = "0.16", default-features = false, features = [
   "tokio_fsm",
   "validate",
 ], optional = true }
-bincode = { version = "2.0.0", features = ["derive"], optional = true }
-bon = "3.3.0"
+bincode = { version = "2.0.1", features = ["derive"], optional = true }
+bon = "3.9.3"
 convi = { version = "0.1.1", features = ["min_target_pointer_width_32"] }
-derive_more = { version = "2.0.1", features = ["from"] }
+derive_more = { version = "2.1.1", features = ["from"] }
 fnv = "1.0.7"
-futures-lite = "2.6.0"
+futures-lite = "2.6.1"
 # Keep the library provider-neutral; development targets select ring below.
 iroh = { version = "1.0.3", default-features = false }
 iroh-io = { version = "0.6.2", optional = true }
-snafu = { version = "0.8.5", features = ["rust_1_81"] }
-tokio = { version = "1.44.2", features = ["rt"] }
-tracing = "0.1.41"
+snafu = { version = "0.8.9", features = ["rust_1_81"] }
+tokio = { version = "1.53.1", features = ["rt"] }
+tracing = "0.1.44"
 
 [dev-dependencies]
-clap = { version = "4.5.23", features = ["derive", "env"] }
-data-encoding = "2.7"
+clap = { version = "4.6.4", features = ["derive", "env"] }
+data-encoding = "2.11.0"
 # Tests and examples need a concrete provider for the built-in presets.
 iroh = { version = "1.0.3", default-features = false, features = ["tls-ring"] }
-test-log = { version = "0.2.16", features = ["trace"] }
-tokio = { version = "1.44.2", features = [
+test-log = { version = "0.2.21", features = ["trace"] }
+tokio = { version = "1.53.1", features = [
   "macros",
   "rt-multi-thread",
   "signal",
   "sync",
 ] }
-tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [[example]]
 name = "echo"
