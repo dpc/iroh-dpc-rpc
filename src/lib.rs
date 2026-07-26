@@ -1,3 +1,6 @@
+#[cfg(target_pointer_width = "16")]
+compile_error!("iroh-dpc-rpc requires a target pointer width of at least 32 bits");
+
 #[cfg(feature = "bao")]
 pub mod bao;
 #[cfg(feature = "bincode")]
@@ -10,7 +13,6 @@ use std::marker::Sync;
 use std::result::Result;
 use std::sync::Arc;
 
-use convi::CastInto as _;
 use derive_more::From;
 use error::Whatever;
 use fnv::FnvHashMap;
@@ -23,7 +25,12 @@ use tracing::debug;
 use util_error::BoxedError;
 
 const LOG_TARGET: &str = "iroh-dpc-rpc";
-const LIMIT: u32 = 1_000_000;
+
+/// Maximum encoded size of an ordinary raw or bincode message: 16 MiB.
+///
+/// Messages use an unsigned 32-bit big-endian length prefix. BAO transfers use
+/// separate authenticated length and hash metadata and do not use this limit.
+pub const MAX_MESSAGE_SIZE: u32 = 16 * 1024 * 1024;
 
 pub enum HelloOutcome {
     Continue,
@@ -45,6 +52,10 @@ pub struct RpcRead {
 }
 
 impl RpcRead {
+    /// Read one raw message framed by a four-byte big-endian length.
+    ///
+    /// The length is rejected before payload allocation when it exceeds
+    /// [`MAX_MESSAGE_SIZE`].
     pub async fn read_message_raw(&mut self) -> RpcReadResult<Vec<u8>> {
         let mut len_bytes = [0u8; 4];
         self.recv
@@ -55,11 +66,15 @@ impl RpcRead {
 
         let len = u32::from_be_bytes(len_bytes);
 
-        if LIMIT < len {
-            return ReadLenSnafu { len, limit: LIMIT }.fail();
+        if MAX_MESSAGE_SIZE < len {
+            return ReadLenSnafu {
+                len,
+                limit: MAX_MESSAGE_SIZE,
+            }
+            .fail();
         }
 
-        let len = len.cast_into();
+        let len = usize::try_from(len).expect("u32 fits in usize on supported targets");
 
         let mut resp_bytes = vec![0u8; len];
 
@@ -91,6 +106,7 @@ impl RpcRead {
 pub enum RpcWriteError {
     Write { source: BoxedError },
     WriteLen { len: u32, limit: u32 },
+    WriteLenOverflow { len: usize, limit: u32 },
     Encoding { source: BoxedError },
 }
 
@@ -113,15 +129,35 @@ impl RpcWrite {
         Ok(())
     }
 
+    /// Write one raw message framed by a four-byte big-endian length.
+    ///
+    /// The payload is rejected before any bytes are written when it exceeds
+    /// [`MAX_MESSAGE_SIZE`].
     pub async fn write_message_raw(&mut self, msg: &[u8]) -> RpcWriteResult<()> {
+        let len = message_len(msg.len())?;
         self.send
-            .write_all(&msg.len().to_be_bytes())
+            .write_all(&len.to_be_bytes())
             .await
             .boxed()
             .context(WriteSnafu)?;
         self.send.write_all(msg).await.boxed().context(WriteSnafu)?;
         Ok(())
     }
+}
+
+fn message_len(len: usize) -> RpcWriteResult<u32> {
+    let len = u32::try_from(len).map_err(|_| RpcWriteError::WriteLenOverflow {
+        len,
+        limit: MAX_MESSAGE_SIZE,
+    })?;
+    if MAX_MESSAGE_SIZE < len {
+        return WriteLenSnafu {
+            len,
+            limit: MAX_MESSAGE_SIZE,
+        }
+        .fail();
+    }
+    Ok(len)
 }
 
 /// Type erased handler fn

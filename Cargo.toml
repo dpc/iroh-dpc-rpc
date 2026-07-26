@@ -19,7 +19,6 @@ bao-tree = { version = "0.16", default-features = false, features = [
 ], optional = true }
 bincode = { version = "2.0.1", features = ["derive"], optional = true }
 bon = "3.9.3"
-convi = { version = "0.1.1", features = ["min_target_pointer_width_32"] }
 derive_more = { version = "2.1.1", features = ["from"] }
 fnv = "1.0.7"
 futures-lite = "2.6.1"

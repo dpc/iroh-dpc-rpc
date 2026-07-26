@@ -494,12 +494,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "convi"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e09d86771e4e04fa7074972538a94795d68a804fe294b5239aca6c399e123a9"
-
-[[package]]
 name = "cordyceps"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1728,7 +1722,6 @@ dependencies = [
  "bincode",
  "bon",
  "clap",
- "convi",
  "data-encoding",
  "derive_more",
  "fnv",

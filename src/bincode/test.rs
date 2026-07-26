@@ -1,10 +1,12 @@
+use bincode::config::Config as _;
+use bincode::error::DecodeError;
 use bincode::{Decode, Encode};
 use iroh::protocol::Router;
 use iroh::{Endpoint, endpoint::presets};
 use test_log::test;
 
-use crate::bincode::RpcExtBincode;
-use crate::{DpcRpc, RpcExt};
+use crate::bincode::{RpcExtBincode, STD_BINCODE_CONFIG, decode_whole};
+use crate::{DpcRpc, MAX_MESSAGE_SIZE, RpcExt, RpcWriteError, message_len};
 
 const TEST_RPC_ID: u16 = 1;
 const TEST_RPC_ALPN: &[u8] = b"bincode-test-rpc";
@@ -21,6 +23,49 @@ struct TestResponse {
     id: u32,
     message: String,
     data: Vec<u8>,
+}
+
+#[test]
+fn bincode_rejects_trailing_and_truncated_payloads() {
+    assert_eq!(decode_whole::<()>(&[]).unwrap(), ());
+
+    let encoded =
+        bincode::encode_to_vec("message".to_owned(), STD_BINCODE_CONFIG).expect("encoding works");
+    assert_eq!(
+        decode_whole::<String>(&encoded).unwrap(),
+        "message".to_owned()
+    );
+
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(decode_whole::<String>(&trailing).is_err());
+
+    let truncated = &encoded[..encoded.len() - 1];
+    assert!(decode_whole::<String>(truncated).is_err());
+}
+
+#[test]
+fn bincode_uses_the_raw_message_limit() {
+    assert_eq!(STD_BINCODE_CONFIG.limit(), Some(MAX_MESSAGE_SIZE as usize));
+
+    let oversized_element_count = MAX_MESSAGE_SIZE as usize / size_of::<u64>() + 1;
+    let encoded_len = bincode::encode_to_vec(oversized_element_count, STD_BINCODE_CONFIG).unwrap();
+    assert!(matches!(
+        decode_whole::<Vec<u64>>(&encoded_len),
+        Err(DecodeError::LimitExceeded)
+    ));
+
+    assert_eq!(
+        message_len(MAX_MESSAGE_SIZE as usize).unwrap(),
+        MAX_MESSAGE_SIZE
+    );
+    assert!(matches!(
+        message_len(MAX_MESSAGE_SIZE as usize + 1),
+        Err(RpcWriteError::WriteLen {
+            limit: MAX_MESSAGE_SIZE,
+            ..
+        })
+    ));
 }
 
 #[test(tokio::test)]

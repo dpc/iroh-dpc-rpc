@@ -1,7 +1,6 @@
 use bao_tree::io::outboard::{EmptyOutboard, PreOrderMemOutboard};
 use bao_tree::io::round_up_to_chunks;
 use bao_tree::{BlockSize, ByteRanges};
-use convi::CastInto as _;
 use iroh_io::{TokioStreamReader, TokioStreamWriter};
 use snafu::{OptionExt as _, ResultExt as _};
 
@@ -51,7 +50,8 @@ impl super::RpcRead {
             root: hash,
         };
 
-        let mut decoded = Vec::with_capacity(len.cast_into());
+        let capacity = usize::try_from(len).expect("u32 fits in usize on supported targets");
+        let mut decoded = Vec::with_capacity(capacity);
         bao_tree::io::fsm::decode_ranges(
             TokioStreamReader(&mut self.recv),
             ranges,
