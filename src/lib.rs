@@ -1,3 +1,18 @@
+//! RPC dispatch over bidirectional iroh streams.
+//!
+//! Registering at least one hello handler enables a per-connection negotiation
+//! phase. During that phase, the server accepts streams serially and dispatches
+//! only hello handlers. The client must perform application-level
+//! synchronization with a hello handler that returns [`HelloOutcome::Promote`]
+//! before it opens ordinary or concurrent RPC streams. Opening an ordinary
+//! stream early is unsupported: it cannot run before promotion, and if accepted
+//! as the next hello stream its ID is unknown and disconnects the connection.
+//!
+//! The framework never writes an acknowledgement or any other reply. Every
+//! handler owns its [`RpcWrite`] and [`RpcRead`] and is responsible for its
+//! application protocol, including writing and finishing any response. The
+//! [`HelloOutcome`] takes effect only after the handler future returns.
+
 #[cfg(target_pointer_width = "16")]
 compile_error!("iroh-dpc-rpc requires a target pointer width of at least 32 bits");
 
@@ -15,6 +30,7 @@ use std::marker::Sync;
 use std::num::NonZeroUsize;
 use std::result::Result;
 use std::sync::Arc;
+use std::time::Duration;
 
 use derive_more::From;
 use error::Whatever;
@@ -33,15 +49,29 @@ const LOG_TARGET: &str = "iroh-dpc-rpc";
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION: NonZeroUsize =
     NonZeroUsize::new(64).expect("default concurrency is nonzero");
 
+/// Default total time allowed for a connection's hello negotiation.
+pub const DEFAULT_HELLO_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Maximum encoded size of an ordinary raw or bincode message: 16 MiB.
 ///
 /// Messages use an unsigned 32-bit big-endian length prefix. BAO transfers use
 /// separate authenticated length and hash metadata and do not use this limit.
 pub const MAX_MESSAGE_SIZE: u32 = 16 * 1024 * 1024;
 
+/// Determines the server's next state after one hello handler returns.
+///
+/// The outcome does not write to the stream. The handler owns any reply and
+/// should complete its application-level synchronization before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelloOutcome {
+    /// Keep negotiating and serially accept another hello stream.
     Continue,
+    /// Finish negotiation and begin concurrent ordinary RPC dispatch.
     Promote,
+    /// Close the connection without accepting another stream.
+    ///
+    /// Connection closure can preempt buffered stream data, so this outcome
+    /// does not guarantee delivery of a reply written by the handler.
     Disconnect,
 }
 
@@ -119,9 +149,7 @@ pub enum RpcWriteError {
 
 pub type RpcWriteResult<T> = Result<T, RpcWriteError>;
 
-pub const ACK_OK: u8 = 0;
-pub const ACK_RPC_ID_NOT_FOUND: u8 = 1;
-
+/// Sending half of an RPC stream.
 pub struct RpcWrite {
     send: SendStream,
 }
@@ -199,6 +227,8 @@ struct DpcRpcInner<S> {
     handlers_hello: FnvHashMap<RpcId, HandlerHelloFn<S>>,
     /// Per-connection bound for ordinary request handler tasks.
     max_concurrent_requests_per_connection: NonZeroUsize,
+    /// Total deadline for the serial hello phase.
+    hello_negotiation_timeout: Duration,
     /// Shared cancellation and connection-drain state.
     lifecycle: handler_lifecycle::HandlerLifecycle,
 }
@@ -210,6 +240,13 @@ struct DpcRpcInner<S> {
 /// waits for those tasks to terminate, and the handler cannot be restarted.
 /// Handler futures must be cancellation-safe because shutdown may drop them at
 /// any await point.
+///
+/// Registering any hello handler activates a serial hello phase for every
+/// connection. Unknown hello IDs, failure to read an ID, handler errors,
+/// [`HelloOutcome::Disconnect`], and expiry of the negotiation timeout all
+/// close the connection without running ordinary handlers. Remote closure or
+/// EOF ends the connection. Only [`HelloOutcome::Promote`] enters ordinary
+/// concurrent dispatch.
 #[derive(Clone)]
 pub struct DpcRpc<S> {
     inner: Arc<DpcRpcInner<S>>,
@@ -330,6 +367,16 @@ impl<S> DpcRpc<S> {
             default = DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION
         )]
         max_concurrent_requests_per_connection: NonZeroUsize,
+        /// Set the total deadline for hello negotiation on each connection.
+        ///
+        /// The deadline starts when the protocol accepts the connection and
+        /// covers waiting for streams, reading IDs, and running all hello
+        /// handlers. On expiry, the current hello handler is dropped and the
+        /// connection is closed. The default is
+        /// [`DEFAULT_HELLO_NEGOTIATION_TIMEOUT`]. This setting has no effect
+        /// when no hello handlers are registered.
+        #[builder(default = DEFAULT_HELLO_NEGOTIATION_TIMEOUT)]
+        hello_negotiation_timeout: Duration,
     ) -> Self {
         Self {
             inner: Arc::new(DpcRpcInner {
@@ -337,6 +384,7 @@ impl<S> DpcRpc<S> {
                 handlers,
                 handlers_hello,
                 max_concurrent_requests_per_connection,
+                hello_negotiation_timeout,
                 lifecycle: handler_lifecycle::HandlerLifecycle::new(),
             }),
         }
@@ -347,6 +395,10 @@ impl<BS: dpc_rpc_builder::State, S> DpcRpcBuilder<S, BS>
 where
     S: Send + Clone,
 {
+    /// Register an ordinary handler for an RPC ID.
+    ///
+    /// Ordinary handlers can run only after hello negotiation is promoted, if
+    /// any hello handler is registered.
     pub fn handler<F, FF>(mut self, rpc_id: impl Into<RpcId>, handler: F) -> Self
     where
         F: Send + Sync + 'static,
@@ -369,6 +421,11 @@ impl<BS: dpc_rpc_builder::State, S> DpcRpcBuilder<S, BS>
 where
     S: Send + Clone,
 {
+    /// Register a serial hello-negotiation handler for an RPC ID.
+    ///
+    /// Registering any hello handler activates negotiation for every accepted
+    /// connection. The handler owns both stream halves and any reply protocol;
+    /// the framework interprets only its returned [`HelloOutcome`].
     pub fn handler_hello<F, FF>(mut self, rpc_id: impl Into<RpcId>, handler: F) -> Self
     where
         F: Send + Sync + 'static,
@@ -404,24 +461,58 @@ where
             let remote_id = conn.remote_id();
 
             if !s.inner.handlers_hello.is_empty() {
+                let deadline = tokio::time::sleep(s.inner.hello_negotiation_timeout);
+                tokio::pin!(deadline);
                 loop {
                     let accepted = tokio::select! {
                         biased;
-                        _ = registration.cancelled() => return Ok(()),
+                        _ = registration.cancelled() => {
+                            conn.close(0u32.into(), b"RPC handler shutdown");
+                            return Ok(());
+                        }
+                        _ = &mut deadline => {
+                            debug!(
+                                target: LOG_TARGET,
+                                from = %remote_id,
+                                timeout = ?s.inner.hello_negotiation_timeout,
+                                "Hello negotiation timed out"
+                            );
+                            conn.close(0u32.into(), b"RPC hello negotiation timed out");
+                            return Ok(());
+                        }
                         accepted = conn.accept_bi() => accepted,
                     };
-                    let (send, recv) = accepted?;
+                    let (send, recv) = match accepted {
+                        Ok(streams) => streams,
+                        Err(err) => return Err(err.into()),
+                    };
                     let (send, recv) = (RpcWrite { send }, RpcRead { recv });
 
                     let outcome = tokio::select! {
                         biased;
-                        _ = registration.cancelled() => return Ok(()),
+                        _ = registration.cancelled() => {
+                            conn.close(0u32.into(), b"RPC handler shutdown");
+                            return Ok(());
+                        }
+                        _ = &mut deadline => {
+                            debug!(
+                                target: LOG_TARGET,
+                                from = %remote_id,
+                                timeout = ?s.inner.hello_negotiation_timeout,
+                                "Hello negotiation timed out"
+                            );
+                            conn.close(0u32.into(), b"RPC hello negotiation timed out");
+                            return Ok(());
+                        }
                         outcome = s.clone().handle_request_hello(send, recv, remote_id) => outcome,
                     };
                     match outcome {
                         HelloOutcome::Continue => continue,
                         HelloOutcome::Promote => break,
-                        HelloOutcome::Disconnect => return Ok(()),
+                        HelloOutcome::Disconnect => {
+                            conn.close(0u32.into(), b"RPC hello negotiation rejected");
+                            return Ok(());
+                        }
                     };
                 }
             }
@@ -483,7 +574,12 @@ pub type RpcResult<T> = Result<T, RpcError>;
 #[async_trait::async_trait]
 pub trait RpcExt {
     /// Make an rpc with full control over sequence and types of messages being
-    /// sent
+    /// sent.
+    ///
+    /// When the server uses hello handlers, clients must call hello RPCs
+    /// serially and wait for application-defined confirmation that a handler
+    /// returned [`HelloOutcome::Promote`] before opening ordinary or concurrent
+    /// RPCs. This method does not perform that synchronization automatically.
     async fn make_rpc_raw<F, FF, O>(
         &mut self,
         rpc_id: impl Into<RpcId> + Send,

@@ -5,14 +5,34 @@ This is a simple RPC library for Iroh.
 How it works:
 
 * Every rpc call is its own stream.
+* Registering any `handler_hello` activates a serial hello-negotiation phase on
+  every connection. While it is active, only hello handlers can run:
+  `Continue` accepts the next hello stream, `Promote` enters ordinary concurrent
+  dispatch, and `Disconnect` closes the connection. An unknown hello ID, an ID
+  read failure, or a hello-handler error also closes the connection; EOF or
+  remote close ends negotiation. Ordinary handlers cannot run before
+  `Promote`.
+* Clients must issue hello RPCs serially and wait for application-level
+  confirmation from the promoting hello handler before opening ordinary or
+  concurrent RPCs. An early ordinary RPC cannot run before promotion and, if
+  accepted as the next hello stream, its unknown ID disconnects the connection.
+  There is no framework ACK protocol:
+  each handler owns its stream, reply, and stream finishing, and its outcome
+  takes effect only after it returns. A `Disconnect` may preempt buffered reply
+  delivery.
+* The complete hello phase has a 10-second deadline by default, measured from
+  server acceptance across stream waits and all hello handler calls. Configure
+  it with `DpcRpc::builder(...).hello_negotiation_timeout(...)`. Expiry drops
+  the active handler, closes the connection, and never promotes it. Router
+  shutdown likewise cancels an active hello phase and closes the connection.
+  The setting has no effect when no hello handler is registered.
 * Each connection runs at most 64 ordinary request handlers concurrently by
   default. Configure the nonzero per-connection limit with
   `DpcRpc::builder(...).max_concurrent_requests_per_connection(...)`; streams
   above the limit remain subject to iroh's transport backpressure.
   This is a fairness bound, not a global admission limit: applications exposed
   to untrusted peers must separately limit accepted connections or authorize
-  peers. Hello handlers run serially per connection but are not globally
-  bounded.
+  peers. Hello phases are serial per connection but are not globally bounded.
 * Router shutdown cancels blocked hello and ordinary handlers and waits for
   their tasks to terminate. Ordinary-handler errors and panics are logged
   instead of being silently detached. Handler futures must be cancellation-safe:
