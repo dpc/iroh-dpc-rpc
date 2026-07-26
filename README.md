@@ -43,14 +43,20 @@ How it works:
   accept payloads through 16 MiB. Receivers reject larger lengths before
   allocating, and senders reject larger payloads before writing.
 * BAO transfers are exempt from the ordinary 16 MiB cap and intended for large
-  payloads. The current convenience API accepts lengths through `u32::MAX`;
-  callers convey the length and authenticated BLAKE3 root out of band, and
-  decoding verifies the received bytes against them.
+  payloads, but they are not ordinary framed messages. The application must
+  convey and authenticate the `(u32 length, BLAKE3 root)` metadata out of band.
+  The current convenience receiver accepts lengths through `u32::MAX`,
+  preallocates for that length, and materializes the full verified payload.
+  The sender takes a complete slice and builds an in-memory outboard. Both
+  methods return encoding, verification, or transport failures; partial
+  verification does not make them streaming APIs. A receive failure can leave
+  unread unframed bytes, so callers must abandon that RPC stream rather than
+  attempt another read.
 
 Support:
 
 * `bincode`-encoded messages
-* `bao-tree`-encoded messages (for incremental verification)
+* `bao-tree`-encoded transfers with authenticated whole-payload verification
 
 Not exactly rocket science.
 

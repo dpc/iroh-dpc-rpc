@@ -2,9 +2,10 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, endpoint::presets};
 use test_log::test;
 
-use crate::{DpcRpc, RpcExt};
-use bao_tree::io::outboard::{EmptyOutboard, PreOrderMemOutboard};
-use bao_tree::{BaoTree, BlockSize, ChunkRanges};
+use bao_tree::io::outboard::PreOrderMemOutboard;
+use bao_tree::{BlockSize, ChunkRanges};
+
+use crate::{DpcRpc, RpcError, RpcExt, RpcReadError};
 
 const TEST_RPC_ID: u16 = 1;
 const TEST_RPC_ALPN: &[u8] = b"bao-test-rpc";
@@ -89,45 +90,58 @@ async fn encoded_fixture(data: &[u8]) -> (Vec<u8>, PreOrderMemOutboard<Vec<u8>>)
     (encoded, outboard)
 }
 
-#[test(tokio::test)]
-async fn test_bao_fsm_rejects_truncated_input() {
-    let data = vec![42; 16385];
-    let (mut encoded, outboard) = encoded_fixture(&data).await;
-    encoded.pop();
-    let mut empty_outboard = EmptyOutboard {
-        tree: outboard.tree,
-        root: outboard.root,
-    };
-    let mut decoded = Vec::new();
+async fn assert_rpc_rejects_bao(encoded: &[u8], len: u32, root: bao_tree::blake3::Hash) {
+    let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let rpc = DpcRpc::builder(())
+        .handler(TEST_RPC_ID, move |_, mut w, mut r| async move {
+            let rejected = matches!(
+                r.read_message_bao(len, root).await,
+                Err(RpcError::Read {
+                    source: RpcReadError::Decoding { .. }
+                })
+            );
+            w.write_message_raw(&[u8::from(rejected)]).await?;
+            Ok(())
+        })
+        .build();
+    let server_addr = server_endpoint.addr();
+    let router = Router::builder(server_endpoint)
+        .accept(TEST_RPC_ALPN, rpc)
+        .spawn();
+    let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+    let conn = client_endpoint
+        .connect(server_addr, TEST_RPC_ALPN)
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&TEST_RPC_ID.to_be_bytes()).await.unwrap();
+    send.write_all(encoded).await.unwrap();
+    send.finish().unwrap();
 
-    let result = bao_tree::io::fsm::decode_ranges(
-        std::io::Cursor::new(encoded.as_slice()),
-        ChunkRanges::all(),
-        &mut decoded,
-        &mut empty_outboard,
-    )
-    .await;
+    let mut reply = [0; 5];
+    recv.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [0, 0, 0, 1, 1]);
 
-    assert!(result.is_err());
+    client_endpoint.close().await;
+    router.shutdown().await.unwrap();
 }
 
 #[test(tokio::test)]
-async fn test_bao_fsm_rejects_hash_mismatch() {
+async fn test_rpc_read_bao_rejects_truncated_input() {
     let data = vec![42; 16385];
-    let (encoded, outboard) = encoded_fixture(&data).await;
-    let mut empty_outboard = EmptyOutboard {
-        tree: BaoTree::new(data.len() as u64, outboard.tree.block_size()),
-        root: bao_tree::blake3::hash(b"wrong root"),
-    };
-    let mut decoded = Vec::new();
+    let (mut encoded, outboard) = encoded_fixture(&data).await;
+    encoded.pop();
+    assert_rpc_rejects_bao(&encoded, data.len().try_into().unwrap(), outboard.root).await;
+}
 
-    let result = bao_tree::io::fsm::decode_ranges(
-        std::io::Cursor::new(encoded.as_slice()),
-        ChunkRanges::all(),
-        &mut decoded,
-        &mut empty_outboard,
+#[test(tokio::test)]
+async fn test_rpc_read_bao_rejects_hash_mismatch() {
+    let data = vec![42; 16385];
+    let (encoded, _) = encoded_fixture(&data).await;
+    assert_rpc_rejects_bao(
+        &encoded,
+        data.len().try_into().unwrap(),
+        bao_tree::blake3::hash(b"wrong root"),
     )
     .await;
-
-    assert!(result.is_err());
 }

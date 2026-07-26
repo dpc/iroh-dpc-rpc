@@ -10,6 +10,16 @@ use crate::{DecodingSnafu, EncodingSnafu, RpcResult};
 mod test;
 
 impl super::RpcWrite {
+    /// Write one complete payload as an unframed BAO transfer and return its
+    /// BLAKE3 root.
+    ///
+    /// The application protocol must convey and authenticate both the `u32`
+    /// payload length and returned root out of band. This method does not write an
+    /// ordinary four-byte message length and is not subject to
+    /// [`crate::MAX_MESSAGE_SIZE`]. It accepts one complete slice, constructs
+    /// the BAO outboard in memory, and writes the encoded transfer; it is not a
+    /// streaming producer API. A length that cannot fit in `u32` is rejected
+    /// before transfer; encoding and transport failures are also returned.
     pub async fn write_message_bao(&mut self, bytes: &[u8]) -> RpcResult<bao_tree::blake3::Hash> {
         let bytes_len = crate::checked_write_len(bytes.len(), u32::MAX)?;
         /// Use a block size of 16 KiB, a good default
@@ -34,6 +44,19 @@ impl super::RpcWrite {
 }
 
 impl super::RpcRead {
+    /// Read and verify one complete unframed BAO transfer against its expected
+    /// length and BLAKE3 root.
+    ///
+    /// The application protocol must obtain and authenticate `len` and `hash`
+    /// out of band. BAO bytes do not carry the ordinary four-byte message
+    /// framing and are not subject to [`crate::MAX_MESSAGE_SIZE`]. This
+    /// convenience method accepts lengths through [`u32::MAX`], preallocates
+    /// for `len`, and materializes the complete verified payload in a
+    /// [`Vec`]; BAO's incremental verification does not make this a streaming
+    /// consumer API. Truncation, root mismatch, decoding, and transport
+    /// failures are returned, and any partially verified data is discarded.
+    /// Because the encoding has no resynchronization boundary, the caller must
+    /// abandon the RPC stream after any receive failure.
     pub async fn read_message_bao(
         &mut self,
         len: u32,
