@@ -3,8 +3,27 @@ name = "iroh-dpc-rpc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
-license = "MIT OR APACHE-2.0 OR MPL-2.0"
-description = "dpc's Iroh rpc library"
+authors = ["dpc"]
+description = "Typed RPC dispatch over bidirectional iroh streams"
+license = "MIT OR Apache-2.0 OR MPL-2.0"
+readme = "README.md"
+repository = "https://app.radicle.xyz/nodes/radicle.dpc.pw/rad:z6mGakj4BEGBzMNutxC8vWViztYj"
+homepage = "https://app.radicle.xyz/nodes/radicle.dpc.pw/rad:z6mGakj4BEGBzMNutxC8vWViztYj"
+documentation = "https://docs.rs/iroh-dpc-rpc"
+keywords = ["async", "bincode", "iroh", "p2p", "rpc"]
+categories = ["asynchronous", "encoding", "network-programming"]
+include = [
+  "/CHANGELOG.md",
+  "/Cargo.lock",
+  "/Cargo.toml",
+  "/LICENSE-APACHE",
+  "/LICENSE-MIT",
+  "/LICENSE-MPL-2.0",
+  "/README.md",
+  "/SECURITY.md",
+  "/examples/**",
+  "/src/**",
+]
 
 [features]
 bao = ["dep:bao-tree", "dep:iroh-io"]
@@ -61,3 +80,7 @@ lto = "off"
 
 [profile.ci.package."*"]
 debug = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
