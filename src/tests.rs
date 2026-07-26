@@ -21,28 +21,38 @@ fn it_compiles() {
 
 #[test]
 fn message_length_boundaries_use_u32_prefixes() {
-    assert_eq!(message_len(0).unwrap().to_be_bytes(), [0, 0, 0, 0]);
     assert_eq!(
-        message_len(MAX_MESSAGE_SIZE as usize)
+        checked_write_len(0, MAX_MESSAGE_SIZE)
+            .unwrap()
+            .to_be_bytes(),
+        [0, 0, 0, 0]
+    );
+    assert_eq!(
+        checked_write_len(MAX_MESSAGE_SIZE as usize, MAX_MESSAGE_SIZE)
             .unwrap()
             .to_be_bytes(),
         MAX_MESSAGE_SIZE.to_be_bytes()
     );
 
     assert!(matches!(
-        message_len(MAX_MESSAGE_SIZE as usize + 1),
+        checked_write_len(MAX_MESSAGE_SIZE as usize + 1, MAX_MESSAGE_SIZE),
         Err(RpcWriteError::WriteLen {
             len,
-            limit: MAX_MESSAGE_SIZE,
-        }) if len == MAX_MESSAGE_SIZE + 1
+            limit,
+        }) if len == MAX_MESSAGE_SIZE as usize + 1
+            && limit == MAX_MESSAGE_SIZE as usize
     ));
+    assert_eq!(
+        checked_write_len(u32::MAX as usize, u32::MAX).unwrap(),
+        u32::MAX
+    );
     #[cfg(target_pointer_width = "64")]
     assert!(matches!(
-        message_len(usize::MAX),
-        Err(RpcWriteError::WriteLenOverflow {
-            len: usize::MAX,
-            limit: MAX_MESSAGE_SIZE,
-        })
+        checked_write_len(u32::MAX as usize + 1, u32::MAX),
+        Err(RpcWriteError::WriteLen {
+            len,
+            limit,
+        }) if len == u32::MAX as usize + 1 && limit == u32::MAX as usize
     ));
 }
 

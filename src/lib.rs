@@ -141,10 +141,22 @@ impl RpcRead {
 
 #[derive(Debug, Snafu)]
 pub enum RpcWriteError {
-    Write { source: BoxedError },
-    WriteLen { len: u32, limit: u32 },
-    WriteLenOverflow { len: usize, limit: u32 },
-    Encoding { source: BoxedError },
+    Write {
+        source: BoxedError,
+    },
+    /// The attempted outgoing payload or encoded output exceeded its byte ceiling.
+    ///
+    /// For bounded bincode encoding, `len` is the cumulative size at the
+    /// rejected writer call because encoding stops before a final size exists.
+    WriteLen {
+        /// Attempted payload or cumulative encoded-output size in bytes.
+        len: usize,
+        /// Applicable payload or output ceiling in bytes.
+        limit: usize,
+    },
+    Encoding {
+        source: BoxedError,
+    },
 }
 
 pub type RpcWriteResult<T> = Result<T, RpcWriteError>;
@@ -169,7 +181,7 @@ impl RpcWrite {
     /// The payload is rejected before any bytes are written when it exceeds
     /// [`MAX_MESSAGE_SIZE`].
     pub async fn write_message_raw(&mut self, msg: &[u8]) -> RpcWriteResult<()> {
-        let len = message_len(msg.len())?;
+        let len = checked_write_len(msg.len(), MAX_MESSAGE_SIZE)?;
         self.send
             .write_all(&len.to_be_bytes())
             .await
@@ -180,19 +192,12 @@ impl RpcWrite {
     }
 }
 
-fn message_len(len: usize) -> RpcWriteResult<u32> {
-    let len = u32::try_from(len).map_err(|_| RpcWriteError::WriteLenOverflow {
-        len,
-        limit: MAX_MESSAGE_SIZE,
-    })?;
-    if MAX_MESSAGE_SIZE < len {
-        return WriteLenSnafu {
-            len,
-            limit: MAX_MESSAGE_SIZE,
-        }
-        .fail();
+fn checked_write_len(len: usize, limit: u32) -> RpcWriteResult<u32> {
+    let limit = limit as usize;
+    if limit < len {
+        return Err(RpcWriteError::WriteLen { len, limit });
     }
-    Ok(len)
+    Ok(len as u32)
 }
 
 /// Type erased handler fn

@@ -9,10 +9,6 @@ use crate::{
 #[cfg(test)]
 mod test;
 
-/// Corrected compatibility alias for the ordinary message size limit.
-#[deprecated(since = "0.1.0", note = "use MAX_MESSAGE_SIZE instead")]
-pub const STANDARD_LIMIT_16M: usize = MAX_MESSAGE_SIZE as usize;
-
 /// Bincode configuration used for every encoded RPC message.
 ///
 /// This is bincode 2's standard variable-integer format with big-endian byte
@@ -81,13 +77,19 @@ fn encode_bounded<T: Encode>(v: &T) -> RpcWriteResult<Vec<u8>> {
                 bincode::error::EncodeError::Other(MESSAGE_SIZE_LIMIT_EXCEEDED)
             ) && let Some(len) = writer.rejected_len
             {
-                return Err(crate::message_len(len).expect_err("rejected length exceeds limit"));
+                return Err(crate::RpcWriteError::WriteLen {
+                    len,
+                    limit: MAX_MESSAGE_SIZE as usize,
+                });
             }
             return Err(source).boxed().context(EncodingSnafu);
         }
         Ok(()) if writer.rejected_len.is_some() => {
             let len = writer.rejected_len.expect("checked above");
-            return Err(crate::message_len(len).expect_err("rejected length exceeds limit"));
+            return Err(crate::RpcWriteError::WriteLen {
+                len,
+                limit: MAX_MESSAGE_SIZE as usize,
+            });
         }
         Ok(()) => {}
     }

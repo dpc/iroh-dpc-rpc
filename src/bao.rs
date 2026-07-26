@@ -2,19 +2,16 @@ use bao_tree::io::outboard::{EmptyOutboard, PreOrderMemOutboard};
 use bao_tree::io::round_up_to_chunks;
 use bao_tree::{BlockSize, ByteRanges};
 use iroh_io::{TokioStreamReader, TokioStreamWriter};
-use snafu::{OptionExt as _, ResultExt as _};
+use snafu::ResultExt as _;
 
-use crate::{DecodingSnafu, EncodingSnafu, RpcResult, WriteLenSnafu};
+use crate::{DecodingSnafu, EncodingSnafu, RpcResult};
 
 #[cfg(test)]
 mod test;
 
 impl super::RpcWrite {
     pub async fn write_message_bao(&mut self, bytes: &[u8]) -> RpcResult<bao_tree::blake3::Hash> {
-        let bytes_len = u32::try_from(bytes.len()).ok().context(WriteLenSnafu {
-            len: u32::MAX,
-            limit: u32::MAX,
-        })?;
+        let bytes_len = crate::checked_write_len(bytes.len(), u32::MAX)?;
         /// Use a block size of 16 KiB, a good default
         /// for most cases
         const BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);

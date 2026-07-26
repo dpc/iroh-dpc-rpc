@@ -6,7 +6,7 @@ use iroh::{Endpoint, endpoint::presets};
 use test_log::test;
 
 use crate::bincode::{RpcExtBincode, STD_BINCODE_CONFIG, decode_whole, encode_bounded};
-use crate::{DpcRpc, MAX_MESSAGE_SIZE, RpcExt, RpcWriteError, message_len};
+use crate::{DpcRpc, MAX_MESSAGE_SIZE, RpcExt, RpcWriteError};
 
 const TEST_RPC_ID: u16 = 1;
 const TEST_RPC_ALPN: &[u8] = b"bincode-test-rpc";
@@ -54,18 +54,6 @@ fn bincode_uses_the_raw_message_limit() {
         decode_whole::<Vec<u64>>(&encoded_len),
         Err(DecodeError::LimitExceeded)
     ));
-
-    assert_eq!(
-        message_len(MAX_MESSAGE_SIZE as usize).unwrap(),
-        MAX_MESSAGE_SIZE
-    );
-    assert!(matches!(
-        message_len(MAX_MESSAGE_SIZE as usize + 1),
-        Err(RpcWriteError::WriteLen {
-            limit: MAX_MESSAGE_SIZE,
-            ..
-        })
-    ));
 }
 
 #[test]
@@ -97,8 +85,9 @@ fn bincode_stops_encoding_at_the_raw_message_limit() {
         encode_bounded(&Chunked { writes: &writes }),
         Err(RpcWriteError::WriteLen {
             len,
-            limit: MAX_MESSAGE_SIZE,
-        }) if len == MAX_MESSAGE_SIZE + 1024 * 1024
+            limit,
+        }) if len == MAX_MESSAGE_SIZE as usize + 1024 * 1024
+            && limit == MAX_MESSAGE_SIZE as usize
     ));
     assert_eq!(writes.get(), 17);
 }
