@@ -115,12 +115,17 @@ impl RpcRead {
     }
 }
 
-/// Extension trait adding bincode-encoded rpc functionality to
-/// [`iroh::endpoint::Connection`]
+/// Extension trait adding bincode-encoded RPC calls to an iroh connection.
+///
+/// Values use [`STD_BINCODE_CONFIG`] and one complete ordinary 16 MiB-limited
+/// frame each. Both peers must use compatible Rust data models and bincode
+/// configuration; this crate performs no schema or version negotiation.
 #[async_trait::async_trait]
 pub trait RpcExtBincode: RpcExt {
-    /// Make a simple request-response rpc, where both messages are encoded
-    /// using `bincode`
+    /// Send one bincode request and read one bincode response on a new RPC stream.
+    ///
+    /// This convenience call does not finish the send stream, set a deadline, or
+    /// retry. The response must consume its entire ordinary frame.
     async fn make_request_response_bincode<Req, Resp>(
         &mut self,
         rpc_id: impl Into<RpcId> + Send,

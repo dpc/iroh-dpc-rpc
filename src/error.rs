@@ -1,6 +1,6 @@
 use snafu::Snafu;
 
-/// Snafu's `Whatever`, but `Send + Sync`
+/// Snafu's catch-all error type adapted to be `Send + Sync`.
 #[derive(Debug, Snafu)]
 #[snafu(whatever, display("{message}"))]
 pub struct Whatever {

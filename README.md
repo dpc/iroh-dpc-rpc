@@ -2,6 +2,9 @@
 
 This is a simple RPC library for Iroh.
 
+Read [Security and reliability](./SECURITY.md) before deploying it against
+untrusted peers.
+
 How it works:
 
 * Every rpc call is its own stream.
@@ -37,7 +40,7 @@ How it works:
   their tasks to terminate. Ordinary-handler errors and panics are logged
   instead of being silently detached. Handler futures must be cancellation-safe:
   shutdown can drop them at any await point.
-* Each stream starts with a `u16` rpc id.
+* Each stream starts with an unsigned big-endian `u16` rpc id.
 * After that both sides can send one or more messages. Ordinary raw and
   `bincode` messages use an exact four-byte, big-endian `u32` length prefix and
   accept payloads through 16 MiB. Receivers reject larger lengths before

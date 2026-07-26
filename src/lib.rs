@@ -12,14 +12,44 @@
 //! handler owns its [`RpcWrite`] and [`RpcRead`] and is responsible for its
 //! application protocol, including writing and finishing any response. The
 //! [`HelloOutcome`] takes effect only after the handler future returns.
+//!
+//! # Wire format
+//!
+//! Each call occupies one iroh bidirectional stream. The initiator first writes
+//! the RPC ID as an unsigned 16-bit integer in big-endian order. Everything after
+//! the ID belongs to the handler. [`RpcWrite::write_message_raw`] and
+//! [`RpcRead::read_message_raw`] frame each ordinary message as a big-endian
+//! `u32` byte length followed by exactly that many bytes. The encoded payload is
+//! limited to [`MAX_MESSAGE_SIZE`] (16 MiB).
+//!
+//! The `bincode` feature uses bincode 2 with [`bincode::STD_BINCODE_CONFIG`];
+//! each value occupies one complete ordinary frame and trailing bytes are an
+//! error. The `bao` feature instead provides unframed, whole-payload convenience
+//! transfers. Applications must communicate and authenticate their length and
+//! root hash separately; see [`bao`] for the current allocation limitations.
+//!
+//! # Compatibility and responsibilities
+//!
+//! RPC IDs, handler-specific message order and types, hello exchanges, enabled
+//! codecs, and application error replies form the application protocol. Peers
+//! must agree on all of them. This crate does not negotiate versions, authorize
+//! authenticated iroh identities, impose request deadlines, retry calls, finish
+//! send streams, or define an error frame. A handler error ends dispatch for that
+//! stream and is logged by the server; callers observe only resulting
+//! application or transport behavior.
+
+#![warn(missing_docs)]
 
 #[cfg(target_pointer_width = "16")]
 compile_error!("iroh-dpc-rpc requires a target pointer width of at least 32 bits");
 
 #[cfg(feature = "bao")]
+/// Unframed, authenticated whole-payload BAO transfer helpers.
 pub mod bao;
 #[cfg(feature = "bincode")]
+/// Bincode 2 encoding helpers for ordinary framed messages.
 pub mod bincode;
+/// Internal catch-all error support retained as public API.
 pub mod error;
 mod handler_lifecycle;
 mod handler_tasks;
@@ -76,14 +106,36 @@ pub enum HelloOutcome {
 }
 
 #[derive(Debug, Snafu)]
+/// Failure while reading or decoding an RPC stream.
 pub enum RpcReadError {
-    Read { source: BoxedError },
-    ReadLen { len: u32, limit: u32 },
-    Decoding { source: BoxedError },
+    /// Reading an ID, frame length, or frame payload failed.
+    Read {
+        /// Underlying transport error.
+        source: BoxedError,
+    },
+    /// An ordinary frame declared a length above [`MAX_MESSAGE_SIZE`].
+    ReadLen {
+        /// Peer-declared payload length.
+        len: u32,
+        /// Maximum accepted payload length.
+        limit: u32,
+    },
+    /// A codec could not decode the complete message.
+    Decoding {
+        /// Underlying codec error.
+        source: BoxedError,
+    },
 }
 
+/// Result returned by [`RpcRead`] operations.
 pub type RpcReadResult<T> = Result<T, RpcReadError>;
 
+/// Receiving half of an RPC stream.
+///
+/// The server consumes the initial RPC ID from the request receive stream
+/// before passing this value to a handler. Client callbacks receive the
+/// response receive stream at byte zero; the framework consumes no response
+/// bytes.
 pub struct RpcRead {
     recv: RecvStream,
 }
@@ -92,7 +144,10 @@ impl RpcRead {
     /// Read one raw message framed by a four-byte big-endian length.
     ///
     /// The length is rejected before payload allocation when it exceeds
-    /// [`MAX_MESSAGE_SIZE`].
+    /// [`MAX_MESSAGE_SIZE`]. Such rejection consumes only the length prefix, not
+    /// the declared payload. Abandon the RPC stream after [`RpcReadError::ReadLen`]
+    /// or any other read error; recovery and framing synchronization are not
+    /// guaranteed.
     pub async fn read_message_raw(&mut self) -> RpcReadResult<Vec<u8>> {
         let mut len_bytes = [0u8; 4];
         self.recv
@@ -140,8 +195,11 @@ impl RpcRead {
 }
 
 #[derive(Debug, Snafu)]
+/// Failure while encoding or writing an RPC stream.
 pub enum RpcWriteError {
+    /// Writing a frame or payload to the transport failed.
     Write {
+        /// Underlying transport error.
         source: BoxedError,
     },
     /// The attempted outgoing payload or encoded output exceeded its byte ceiling.
@@ -154,14 +212,21 @@ pub enum RpcWriteError {
         /// Applicable payload or output ceiling in bytes.
         limit: usize,
     },
+    /// A codec could not encode the message.
     Encoding {
+        /// Underlying codec error.
         source: BoxedError,
     },
 }
 
+/// Result returned by [`RpcWrite`] operations.
 pub type RpcWriteResult<T> = Result<T, RpcWriteError>;
 
 /// Sending half of an RPC stream.
+///
+/// Callers receive this value after the initial RPC ID has been written.
+/// Handlers receive it without any framework-generated response; they decide
+/// what to write and whether to finish the send stream.
 pub struct RpcWrite {
     send: SendStream,
 }
@@ -215,6 +280,11 @@ type HandlerHelloFn<S> = Box<
 >;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, From)]
+/// Application-assigned 16-bit RPC method identifier.
+///
+/// Its wire representation is an unsigned big-endian `u16`. Registering the
+/// same ID twice in either the ordinary or hello handler table panics while
+/// building [`DpcRpc`].
 pub struct RpcId(u16);
 
 impl fmt::Display for RpcId {
@@ -357,6 +427,10 @@ impl<S> fmt::Debug for DpcRpc<S> {
 
 #[bon::bon]
 impl<S> DpcRpc<S> {
+    /// Begin building a protocol handler with application state `state`.
+    ///
+    /// The state is cloned for every dispatched handler. Handler registration,
+    /// concurrency, and hello timeout are configured on the returned builder.
     #[builder]
     pub fn new(
         #[builder(start_fn)] state: S,
@@ -404,6 +478,10 @@ where
     ///
     /// Ordinary handlers can run only after hello negotiation is promoted, if
     /// any hello handler is registered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an ordinary handler with the same RPC ID was already registered.
     pub fn handler<F, FF>(mut self, rpc_id: impl Into<RpcId>, handler: F) -> Self
     where
         F: Send + Sync + 'static,
@@ -431,6 +509,10 @@ where
     /// Registering any hello handler activates negotiation for every accepted
     /// connection. The handler owns both stream halves and any reply protocol;
     /// the framework interprets only its returned [`HelloOutcome`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a hello handler with the same RPC ID was already registered.
     pub fn handler_hello<F, FF>(mut self, rpc_id: impl Into<RpcId>, handler: F) -> Self
     where
         F: Send + Sync + 'static,
@@ -562,17 +644,33 @@ where
 }
 
 #[derive(Debug, Snafu)]
+/// Error returned by complete RPC operations and user handlers.
 pub enum RpcError {
+    /// Reading or decoding failed.
     #[snafu(transparent)]
-    Read { source: RpcReadError },
+    Read {
+        /// Underlying read failure.
+        source: RpcReadError,
+    },
+    /// Encoding or writing failed.
     #[snafu(transparent)]
-    Write { source: RpcWriteError },
+    Write {
+        /// Underlying write failure.
+        source: RpcWriteError,
+    },
+    /// Opening the bidirectional stream failed.
     StreamConnection {
+        /// Underlying iroh connection error.
         source: iroh::endpoint::ConnectionError,
     },
+    /// An application or helper operation failed.
     #[snafu(transparent)]
-    Other { source: BoxedError },
+    Other {
+        /// Underlying application or helper error.
+        source: BoxedError,
+    },
 }
+/// Result returned by an RPC operation or handler.
 pub type RpcResult<T> = Result<T, RpcError>;
 
 /// Extension trait adding rpc functionality to [`iroh::endpoint::Connection`]
