@@ -1,6 +1,5 @@
 use bao_tree::io::outboard::{EmptyOutboard, PreOrderMemOutboard};
-use bao_tree::io::round_up_to_chunks;
-use bao_tree::{BlockSize, ByteRanges};
+use bao_tree::{BlockSize, ChunkRanges};
 use iroh_io::{TokioStreamReader, TokioStreamWriter};
 use snafu::ResultExt as _;
 
@@ -22,13 +21,13 @@ impl super::RpcWrite {
     /// the BAO outboard in memory, and writes the encoded transfer; it is not a
     /// streaming producer API. A length that cannot fit in `u32` is rejected
     /// before transfer; encoding and transport failures are also returned.
+    /// An empty payload writes no bytes and returns the BLAKE3 hash of empty data.
     pub async fn write_message_bao(&mut self, bytes: &[u8]) -> RpcResult<bao_tree::blake3::Hash> {
-        let bytes_len = checked_write_len(bytes.len(), u32::MAX)?;
+        checked_write_len(bytes.len(), u32::MAX)?;
         /// Use a block size of 16 KiB, a good default
         /// for most cases
         const BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
-        let ranges = ByteRanges::from(0u64..bytes_len.into());
-        let ranges = round_up_to_chunks(&ranges);
+        let ranges = ChunkRanges::all();
         let mut ob = PreOrderMemOutboard::create(bytes, BLOCK_SIZE);
 
         bao_tree::io::fsm::encode_ranges_validated(
@@ -59,14 +58,14 @@ impl super::RpcRead {
     /// failures are returned, and any partially verified data is discarded.
     /// Because the encoding has no resynchronization boundary, the caller must
     /// abandon the RPC stream after any receive failure.
+    /// For zero length, no bytes are read, but the empty-data root is still verified.
     pub async fn read_message_bao(
         &mut self,
         len: u32,
         hash: bao_tree::blake3::Hash,
     ) -> RpcResult<Vec<u8>> {
         const BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
-        let ranges = ByteRanges::from(0u64..len.into());
-        let ranges = round_up_to_chunks(&ranges);
+        let ranges = ChunkRanges::all();
         let mut ob = EmptyOutboard {
             tree: bao_tree::BaoTree::new(len.into(), BLOCK_SIZE),
             root: hash,

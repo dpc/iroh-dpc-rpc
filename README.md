@@ -3,7 +3,7 @@
 Typed RPC dispatch over bidirectional [iroh] streams. Each call gets its own
 bidirectional stream and starts with a big-endian `u16` RPC ID.
 
-> **Release status:** The API is at its initial `0.1.0` release. Wire protocols
+> **Release status:** The API is in its initial `0.1.x` release series. Wire protocols
 > are application-defined and are not automatically version-negotiated.
 
 Read [Security and reliability](./SECURITY.md) before deploying against
@@ -23,7 +23,7 @@ The minimum supported Rust version (MSRV) is **1.91**.
 
 ```toml
 [dependencies]
-iroh-dpc-rpc = "0.1.0"
+iroh-dpc-rpc = "0.1.1"
 ```
 
 The crate targets **iroh 1.x**. Applications choose an iroh crypto provider;
@@ -40,7 +40,7 @@ Disable defaults when only raw framing is needed:
 
 ```toml
 [dependencies]
-iroh-dpc-rpc = { version = "0.1.0", default-features = false }
+iroh-dpc-rpc = { version = "0.1.1", default-features = false }
 ```
 
 ## Use

@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.1.1
+
+- Fixed empty BAO transfers: senders return the empty-data BLAKE3 root without writing bytes, and receivers verify that root without consuming bytes. Incorrect roots still return decoding errors.
+- Kept nonempty BAO encoding, ordinary framing, and RPC schemas unchanged.
+
 ## 0.1.0
 
 Initial public release.

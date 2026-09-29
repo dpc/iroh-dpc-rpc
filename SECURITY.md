@@ -91,6 +91,8 @@ complete slice and builds an in-memory outboard. Consequently, untrusted
 metadata can request very large allocations even though ordinary frames are
 bounded. Authorize and cap lengths before calling the helper, and abandon the
 stream after a receive failure.
+Zero-length BAO transfers carry no bytes, but the receiver still checks the
+expected empty-data BLAKE3 root before returning an empty payload.
 
 Revisit the convenience API in favor of bounded streaming before using BAO for
 payload sizes or adversarial workloads where full materialization is not an
