@@ -13,7 +13,7 @@ pub enum RpcReadError {
         /// Underlying transport error.
         source: BoxedError,
     },
-    /// An ordinary frame declared a length above [`MAX_MESSAGE_SIZE`].
+    /// An ordinary frame declared a length above the applicable limit.
     ReadLen {
         /// Peer-declared payload length.
         len: u32,
@@ -49,6 +49,18 @@ impl RpcRead {
     /// or any other read error; recovery and framing synchronization are not
     /// guaranteed.
     pub async fn read_message_raw(&mut self) -> RpcReadResult<Vec<u8>> {
+        self.read_message_raw_with_limit(MAX_MESSAGE_SIZE).await
+    }
+
+    /// Read one raw message with a caller-supplied payload limit in bytes.
+    ///
+    /// The effective limit is the smaller of `limit` and [`MAX_MESSAGE_SIZE`].
+    /// If the declared length exceeds that limit, this method returns
+    /// [`RpcReadError::ReadLen`] after reading only the four-byte length prefix,
+    /// without allocating or reading the payload. As with
+    /// [`Self::read_message_raw`], abandon the stream after any read error.
+    pub async fn read_message_raw_with_limit(&mut self, limit: u32) -> RpcReadResult<Vec<u8>> {
+        let limit = limit.min(MAX_MESSAGE_SIZE);
         let mut len_bytes = [0u8; 4];
         self.recv
             .read_exact(len_bytes.as_mut_slice())
@@ -58,12 +70,8 @@ impl RpcRead {
 
         let len = u32::from_be_bytes(len_bytes);
 
-        if MAX_MESSAGE_SIZE < len {
-            return ReadLenSnafu {
-                len,
-                limit: MAX_MESSAGE_SIZE,
-            }
-            .fail();
+        if limit < len {
+            return ReadLenSnafu { len, limit }.fail();
         }
 
         let len = usize::try_from(len).expect("u32 fits in usize on supported targets");

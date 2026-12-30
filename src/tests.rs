@@ -88,6 +88,9 @@ fn message_length_boundaries_use_u32_prefixes() {
 async fn raw_framing_handles_empty_normal_oversize_and_truncation() {
     const ALPN: &[u8] = b"raw-framing-test";
     const RPC_ID: u16 = 1;
+    const LOW_LIMIT_RPC_ID: u16 = 2;
+    const HIGH_LIMIT_RPC_ID: u16 = 3;
+    const LOW_LIMIT: u32 = 3;
 
     let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
     let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
@@ -95,6 +98,16 @@ async fn raw_framing_handles_empty_normal_oversize_and_truncation() {
     let rpc = DpcRpc::builder(result_tx)
         .handler(RPC_ID, |tx, _w, mut r| async move {
             tx.send(r.read_message_raw().await).unwrap();
+            Ok(())
+        })
+        .handler(LOW_LIMIT_RPC_ID, |tx, _w, mut r| async move {
+            tx.send(r.read_message_raw_with_limit(LOW_LIMIT).await)
+                .unwrap();
+            Ok(())
+        })
+        .handler(HIGH_LIMIT_RPC_ID, |tx, _w, mut r| async move {
+            tx.send(r.read_message_raw_with_limit(u32::MAX).await)
+                .unwrap();
             Ok(())
         })
         .build();
@@ -122,6 +135,34 @@ async fn raw_framing_handles_empty_normal_oversize_and_truncation() {
             limit: MAX_MESSAGE_SIZE,
         }) if len == MAX_MESSAGE_SIZE + 1
     ));
+
+    conn.make_rpc_raw(LOW_LIMIT_RPC_ID, |mut w, _r| async move {
+        w.write_message_raw(b"abc").await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        test_timeout(result_rx.recv()).await.unwrap().unwrap(),
+        b"abc"
+    );
+
+    for (rpc_id, ceiling) in [
+        (LOW_LIMIT_RPC_ID, LOW_LIMIT),
+        (HIGH_LIMIT_RPC_ID, MAX_MESSAGE_SIZE),
+    ] {
+        let (mut request, _response) = open_request(&conn, rpc_id).await;
+        request
+            .write_all(&(ceiling + 1).to_be_bytes())
+            .await
+            .unwrap();
+        // Keep the request open without sending a payload: rejection must
+        // depend only on the length prefix, not on receiving payload or EOF.
+        assert!(matches!(
+            test_timeout(result_rx.recv()).await.unwrap(),
+            Err(RpcReadError::ReadLen { len, limit }) if len == ceiling + 1 && limit == ceiling
+        ));
+    }
 
     send_incomplete_frame(&mut conn, RPC_ID, &[0, 0, 0]).await;
     assert!(matches!(
