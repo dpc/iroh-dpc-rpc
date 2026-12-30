@@ -150,6 +150,56 @@ async fn send_incomplete_frame(conn: &mut Connection, rpc_id: u16, bytes: &[u8])
     .unwrap();
 }
 
+#[tokio::test]
+async fn response_stop_distinguishes_request_eof_and_connection_loss() {
+    const ALPN: &[u8] = b"response-stop-test";
+    const RPC_ID: u16 = 1;
+
+    test_timeout(async {
+        let server_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+        server_endpoint.set_alpns(vec![ALPN.to_vec()]);
+        let client_endpoint = Endpoint::bind(presets::Minimal).await.unwrap();
+        let (client, server) = tokio::join!(
+            client_endpoint.connect(server_endpoint.addr(), ALPN),
+            async { server_endpoint.accept().await.unwrap().await.unwrap() },
+        );
+        let client = client.unwrap();
+
+        for close_connection in [false, true] {
+            let (mut request, response) = open_request(&client, RPC_ID).await;
+            request.finish().unwrap();
+            let (send, mut recv) = server.accept_bi().await.unwrap();
+            let mut rpc_id = [0; 2];
+            recv.read_exact(&mut rpc_id).await.unwrap();
+            assert_eq!(rpc_id, RPC_ID.to_be_bytes());
+            assert!(recv.read_chunk(1).await.unwrap().is_none());
+
+            let write = RpcWrite { send };
+            let mut stopped = std::pin::pin!(write.stopped());
+            assert!(
+                futures_lite::future::poll_once(stopped.as_mut())
+                    .await
+                    .is_none()
+            );
+
+            if close_connection {
+                client.close(0u32.into(), b"test connection loss");
+                assert!(matches!(
+                    stopped.await,
+                    Err(iroh::endpoint::StoppedError::ConnectionLost(_))
+                ));
+            } else {
+                drop(response);
+                assert_eq!(stopped.await.unwrap(), Some(0u32.into()));
+            }
+        }
+
+        client_endpoint.close().await;
+        server_endpoint.close().await;
+    })
+    .await;
+}
+
 #[derive(Clone)]
 struct SaturationState {
     started: mpsc::UnboundedSender<()>,

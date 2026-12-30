@@ -1,4 +1,6 @@
-use iroh::endpoint::SendStream;
+use std::future::Future;
+
+use iroh::endpoint::{SendStream, StoppedError, VarInt};
 use snafu::{ResultExt as _, Snafu};
 
 use crate::util_error::BoxedError;
@@ -43,6 +45,22 @@ pub struct RpcWrite {
 }
 
 impl RpcWrite {
+    /// Wait for the peer to stop receiving from this sending half.
+    ///
+    /// Returns `Ok(Some(code))` if the peer stops the stream, `Ok(None)` if it
+    /// acknowledges the finished stream, or an error if the connection is lost
+    /// or 0-RTT is rejected.
+    ///
+    /// A handler can race this future against application work to avoid waiting
+    /// after the caller abandons the response. EOF on the request half does not
+    /// stop the response half. The future does not borrow `RpcWrite`, and
+    /// dropping the future does not stop the stream.
+    pub fn stopped(
+        &self,
+    ) -> impl Future<Output = Result<Option<VarInt>, StoppedError>> + Send + use<> {
+        self.send.stopped()
+    }
+
     pub(crate) async fn write_rpc_id(&mut self, rpc_id: RpcId) -> RpcWriteResult<()> {
         self.send
             .write_all(&rpc_id.0.to_be_bytes())
